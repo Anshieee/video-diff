@@ -1,17 +1,14 @@
-"""Write the results: Markdown for a pull request, a page for a browser, JSON for programs, text for a terminal."""
-import html
-import os
+"""Write the results: Markdown for a pull request, JSON for programs, text for a terminal. The page is in page.py."""
 import re
-from urllib.parse import quote
 
 from . import __version__
+from .page import BOX_NOTE, page_text  # noqa: F401  (cli.py uses page_text from here)
 from .words import FIXES, clock, printable, sentence
 
 MARKER = "<!-- video-diff -->"  # .github/workflows/check.yml finds its own comment by this
 ICON = {"FAIL": "\u274c", "WARN": "\u26a0\ufe0f"}
 VERDICT_ICON = {"ok": "\u2705", "changed": "\U0001f440", "warn": ICON["WARN"], "fail": ICON["FAIL"],
                 "first_run": "\u2139\ufe0f", "error": ICON["FAIL"]}
-BOX_NOTE = "If only a small part changed, a yellow box marks it."
 
 
 def headline(result):
@@ -92,73 +89,6 @@ def comment_text(result, old, new, pictures, picture_url="", linked=True):
     details += checks_table(old, new)
     lines += ["", "<details><summary>Everything else</summary>", "", *details, "</details>"]
     return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).rstrip() + "\n"
-
-
-# ---------------------------------------------------------------- a page that plays both videos
-
-PAGE = """<!DOCTYPE html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Before and after</title><style>
-:root { color-scheme: light dark }
-body { font: 16px/1.5 system-ui, sans-serif; max-width: 1100px; margin: 0 auto; padding: 20px }
-h1 { font-size: 1.3rem; margin: 0 0 8px }
-.videos { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, WIDEpx), 1fr)); gap: 16px }
-figure { margin: 0; text-align: center } figcaption { font-weight: 600 }
-img { max-width: 100%; margin: 8px 8px 0 0; vertical-align: top }
-video { max-width: 100%; max-height: 62vh; background: #888 }
-.controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 16px 0 }
-button { font: inherit; padding: 8px 14px; cursor: pointer } input[type=range] { flex: 1; min-width: 160px }
-</style></head><body>
-<h1>VERDICT</h1>
-PROBLEMS
-<div class="videos">VIDEOS</div>
-<div class="controls"><button id="play">Play both</button>
-<input id="bar" type="range" min="0" max="SECONDS" step="0.01" value="0" aria-label="Time"><span id="time">0.0s</span>
-<label><input id="sound" type="checkbox"> Sound from the new video</label></div>
-<div class="controls">JUMPS</div>
-PICTURES
-<script>
-const all = [...document.querySelectorAll("video")], last = all[all.length - 1], id = name => document.getElementById(name)
-const show = at => { id("bar").value = at; id("time").textContent = (+at).toFixed(1) + "s" }
-const go = at => { all.forEach(v => { v.pause(); v.currentTime = Math.min(at, v.duration || at) }); show(at) }
-const lead = () => all.reduce((a, b) => (b.duration > a.duration ? b : a))
-id("play").onclick = () => {
-  if (!lead().paused) return all.forEach(v => v.pause())
-  const at = lead().ended ? 0 : +id("bar").value
-  all.forEach(v => { v.currentTime = Math.min(at, v.duration || at); if (at < v.duration) v.play() })
-}
-all.forEach(v => { v.onplay = v.onpause = () => id("play").textContent = lead().paused ? "Play both" : "Pause"
-  v.ontimeupdate = () => { if (v === lead() && !v.paused) show(v.currentTime) }
-  v.onerror = () => v.replaceWith("This browser can't play this file.") })
-id("bar").oninput = event => go(+event.target.value)
-id("sound").onchange = event => last.muted = !event.target.checked
-document.querySelectorAll("[data-at]").forEach(b => b.onclick = () => go(+b.dataset.at))
-</script></body></html>
-"""
-
-
-def link_to(path, folder):
-    """A link from a page in `folder` to this file. Relative, so the page never shows private folder names."""
-    try:
-        return quote(os.path.relpath(path, folder).replace(os.sep, "/"))
-    except ValueError:  # Windows: the video is on another drive
-        return path.as_uri()
-
-
-def page_text(result, old, new, pictures, folder):
-    """A page that plays both videos in step, with a button for each moment worth looking at."""
-    videos = "".join(f'<figure><figcaption>{name}</figcaption><video muted playsinline preload="auto" src="'
-                     f'{html.escape(link_to(video["path"], folder))}"></video></figure>'
-                     for name, video in (("Before", old), ("After", new)) if video)
-    problems = "".join(f"<p>{html.escape(line)}</p>" for line in plain_lines(result))
-    jumps = "".join(f'<button data-at="{at:.2f}">{clock(at, True)} {html.escape(title.capitalize())}</button>'
-                    for at, title in result["moments"])
-    images = "".join(f'<img src="{name}" alt="{html.escape(label)}">' for name, label in pictures)
-    note = f"<p>{BOX_NOTE}</p>" if result.get("marked") else ""
-    parts = {"VERDICT": html.escape(printable(headline(result))), "PROBLEMS": problems, "VIDEOS": videos, "JUMPS": jumps,
-             "PICTURES": note + images, "WIDE": "420" if new["ratio"] > 1 else "240",
-             "SECONDS": f"{max(video['seconds'] for video in (old, new) if video):.2f}"}
-    return re.sub("|".join(parts), lambda found: parts[found[0]], PAGE)
 
 
 # ---------------------------------------------------------------- JSON and plain text

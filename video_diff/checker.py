@@ -99,6 +99,15 @@ def probe(video):
     return info
 
 
+def frame_rate(stream):
+    """Return the frames per second, or None if the file does not say."""
+    try:
+        frames, seconds = (float(n) for n in stream.get("avg_frame_rate", "").split("/"))
+        return round(frames / seconds, 3) or None
+    except (ValueError, ZeroDivisionError):
+        return None
+
+
 def is_cut_short(video):
     """True if an MP4 or MOV file ends before the picture and sound data it says it holds."""
     size, at = video.stat().st_size, 0
@@ -615,4 +624,5 @@ def check(video):
          f"no picture at: {', '.join(missing)}" if missing else "pictures from start to end", {}),
     ]
     return {"seconds": round(seconds, 2), "width": width, "height": height, "ratio": round(ratio, 4),
+            "fps": frame_rate(stream),
             "checks": [dict(zip(("id", "name", "status", "detail", "data"), result)) for result in results]}

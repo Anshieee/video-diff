@@ -46,7 +46,17 @@ python3 demo/render.py demo/scenes-broken.json out/new.mp4
 python3 -m video_diff out/old.mp4 out/new.mp4 --page
 ```
 
-The last lines tell you where `before-after.html` is. Open it in a browser: it plays both videos side by side, in step, with a button for each moment worth a look.
+The last lines tell you where `before-after.html` is. Open it in a browser. It opens on the worst moment and plays both videos in step:
+
+| Key | What it does |
+|---|---|
+| `Space` | Play or pause |
+| `←` `→` | One frame back or forward. With `Shift`, one second |
+| `1` to `9` | Jump to a flagged moment |
+| `V` | Put the videos on top of each other, with a divider you can drag |
+| `M` | Sound on or off |
+
+The page is one file that loads nothing from the internet. It links to your two videos and the pictures next to it, so keep them where they are.
 
 ## Use it
 

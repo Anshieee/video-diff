@@ -33,7 +33,8 @@ You need Python 3.9 or newer, and ffmpeg. There is nothing else to install.
 | `video_diff/measure.py` | Turns measurements into problems a viewer would notice |
 | `video_diff/compare.py` | Decides what is new, fixed or already there |
 | `video_diff/pictures.py` | Picks moments and draws the before/after pictures |
-| `video_diff/report.py` | Writes the terminal text, JSON, page and comment |
+| `video_diff/report.py` | Writes the terminal text, JSON and comment |
+| `video_diff/page.py` | Writes `before-after.html`, the player |
 | `.github/workflows/check.yml` | The check other projects use on their pull requests |
 
 ## Ground rules
