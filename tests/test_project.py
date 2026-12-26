@@ -184,15 +184,18 @@ class Instructions(unittest.TestCase):
 
     def test_the_check_is_always_one_exact_version(self):
         """It gets write access, so a recipe must never use a branch, which can change after someone read it."""
-        texts = (REPO / "README.md").read_text(encoding="utf-8"), WORKFLOWS["video-diff.yml"]
+        texts = (REPO / "README.md").read_text(encoding="utf-8"), WORKFLOWS["video-diff.yml"], (REPO / "docs/showcase.html").read_text(encoding="utf-8")
         versions = [version for text in texts for version in re.findall(r"uses: kc975/video-diff/\S+@(\S+)", text)]
-        self.assertEqual((len(RECIPES) + 1, 1), (len(versions), len(set(versions))))
+        self.assertEqual((len(RECIPES) + 2, 1), (len(versions), len(set(versions))))
         self.assertRegex(versions[0], r"^[0-9a-f]{40}$")
         git = ["git", "-C", str(REPO)]
         if (REPO / ".git").exists() and shutil.which("git") and subprocess.run(
                 [*git, "rev-parse", "--is-shallow-repository"], capture_output=True, text=True).stdout.strip() == "false":
-            found = subprocess.run([*git, "show", f"{versions[0]}:.github/workflows/check.yml"], capture_output=True, text=True)
-            self.assertEqual(0, found.returncode, "there is no such version")
+            self.assertEqual("commit", subprocess.run([*git, "cat-file", "-t", versions[0]], capture_output=True, text=True).stdout.strip(), "there is no such version")
+            self.assertEqual(0, subprocess.run([*git, "merge-base", "--is-ancestor", versions[0], "HEAD"]).returncode, "it is not part of this branch")
+            changed = subprocess.run([*git, "diff", "--name-only", versions[0], "HEAD", "--", ".github/workflows/check.yml", "video_diff"],
+                                     capture_output=True, text=True, check=True).stdout.split()
+            self.assertEqual([], changed, "the recipes still run the old code: move them to the commit that changed it (see CONTRIBUTING.md)")
 
     def test_every_picture_in_the_docs_exists_and_is_used(self):
         texts = [(REPO / "README.md", (REPO / "README.md").read_text(encoding="utf-8"), r"!\[[^\]]+\]\(([^)]+)\)"),
