@@ -16,7 +16,7 @@ from unittest import mock
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 import video_diff  # noqa: E402
-from video_diff import cli, measure, tools  # noqa: E402
+from video_diff import checker, cli, decode, measure, tools  # noqa: E402
 
 CLIP = ["-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac"]
 
@@ -147,7 +147,7 @@ class ForPrograms(CommandCase):
         self.assertEqual((problem["id"], problem["level"]), ("black", "FAIL"))
         self.assertAlmostEqual(problem["times"][0][0], 2, delta=0.2)
         self.assertTrue(problem["fix"])
-        self.assertEqual(data["old"], {"file": "old.mp4", "seconds": 5.0, "width": 320, "height": 568})
+        self.assertEqual(data["old"], {"file": "old.mp4", "seconds": 5.0, "width": 320, "height": 568, "fps": 10.0})
         for name in (*data["pictures"], data["page"], data["comment"]):
             self.assertTrue((self.out / name).is_file(), name)
         self.assertNotIn("\\u", data["verdict"])
@@ -250,6 +250,15 @@ class NoOldVideo(CommandCase):
         self.assertIn("could not be read", cli.for_old(damaged, Path("a.mp4"), True)[1])
         with self.assertRaisesRegex(tools.CannotCheck, "No space left"):
             cli.for_old(full, Path("a.mp4"), True)
+
+    def test_an_ffmpeg_that_was_stopped_is_not_blamed_on_the_old_video(self):
+        """Such as by a computer without enough memory. Then nothing was compared, and that must not pass."""
+        def stopped(number):
+            return lambda *words, **options: subprocess.CompletedProcess(words, -number, "", "")
+        for number, reason in ((9, tools.CannotCheck), (15, tools.CannotCheck), (11, tools.BadFile)):  # 11: a damaged file made it crash
+            with self.subTest(number), mock.patch.object(decode, "run", stopped(number)), self.assertRaises(tools.CannotCheck) as raised:
+                checker.check(self.work / "old.mp4")
+            self.assertIs(reason, type(raised.exception))
 
 
 class ResultsFolder(CommandCase):

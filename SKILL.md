@@ -51,8 +51,8 @@ It prints the result as JSON, and saves `video-diff.json`, `before-after.html` a
   "verdict": "This change broke the video: the picture is black from 0:05.0 to 0:07.5.",
   "note": "",
   "error": null,
-  "old": {"file": "old.mp4", "seconds": 15.0, "width": 1080, "height": 1920},
-  "new": {"file": "new.mp4", "seconds": 15.0, "width": 1080, "height": 1920},
+  "old": {"file": "old.mp4", "seconds": 15.0, "width": 1080, "height": 1920, "fps": 30.0},
+  "new": {"file": "new.mp4", "seconds": 15.0, "width": 1080, "height": 1920, "fps": 30.0},
   "new_problems": [
     {
       "id": "black",
@@ -80,7 +80,8 @@ Every result has all of these fields, also when something went wrong. Then the l
 - `level` is `FAIL` or `WARN`. `fix` is `null` if there is no standard advice.
 - `note` is one more sentence that the user should hear, or empty. It says why there was nothing to compare with, or that the scenes could not be lined up.
 - `error` is the reason if `status` is `error`, and `null` in every other case. `old` and `new` are `null` for a video that is missing or could not be read.
-- `kind` is `problem`, `changed`, `added` or `removed`. `old_at` and `new_at` are where to look in each video, and `at` is the place in the new one. `old_at` or `new_at` is `null` if that video doesn't have the scene. `old_at` is also `null` if nobody knows where it was, and `note` says so.
+- `fps` is the frame rate, or `null` if the file does not say. If it changed, a few cuts can land one frame later. Then `status` can be `changed` with no real edit, so look at the pictures.
+- `kind` is `problem`, `changed`, `added` or `removed`. `old_at` and `new_at` are where to look in each video, and `at` is the place in the new one. `old_at` or `new_at` is `null` if that video doesn't have the scene. `old_at` is also `null` if nobody knows for sure where it was, and `note` says so. Then the old video may well have the scene.
 - `older_problems` were there before the change. Mention them, but don't fix them unless asked.
 - `pictures`, `page` and `comment` are file names inside the results folder. `page` and `comment` are `null` without `--page` and `--comment`.
 - `out` is that folder, exactly as it was typed, so it can be a relative path. It is `null` if the command itself was wrong. Only the printed JSON has it, not the saved file.

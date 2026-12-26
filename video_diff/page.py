@@ -72,6 +72,9 @@ video { display: block; width: 100%; aspect-ratio: var(--ratio); background: #22
   background: #0b0d11d9; pointer-events: none }
 .split figcaption span { display: none } .split .after figcaption { top: auto; bottom: 10px; left: auto; right: 10px }
 @container (min-width: 340px) { .split .after figcaption { top: 10px; bottom: auto } }  /* only if both fit in one row */
+/* Each message stays in its own half, or "Not in this version" would cover the scene that only the other video has */
+.split .before .message.missing { clip-path: inset(0 calc(100% - var(--cut)) 0 0) }
+.split .before .message { padding-right: calc(100% - var(--cut) + 26px) } .split .after .message { padding-left: calc(var(--cut) + 26px) }
 .split .screen { cursor: ew-resize } .split .after .screen { clip-path: inset(0 0 0 var(--cut)); outline: 0 }
 .split #wipe { display: block; position: absolute; z-index: 3; top: 0; bottom: 0; left: var(--cut); width: 2px; margin-left: -1px;
   background: #fff; box-shadow: 0 0 0 1px #0008; cursor: ew-resize }
@@ -387,7 +390,7 @@ def find_cards(result, new, pictures):
         image = next(((name, text) for name, text in pictures if moment.title and text.endswith(moment.ending)), None)
         place = {"at": at, "start": at - 0.25 if start is None else start, "end": at + 0.25 if end is None else end,
                  "label": label or clock(at, True), "picture": image, "whole": False}
-        if moment.title and scenes and moment.sure and not moment.scene:
+        if moment.title and scenes and not moment.scene and (moment.sure or scenes.guess(moment.at) is not None):
             place.update(old_place(moment, scenes, fps, place["start"], place["end"]))
         return place
 
@@ -469,8 +472,16 @@ def two_places(moment, found, fps):
 
 
 def tracks_of(found, fps):
-    """[[end of the scene in the new video, how far ahead the old one is], ...], for the scenes that both have."""
-    return [[scene.new_span[1], whole_frames(-scene.shift, fps)] for scene in found.scenes if scene.old_span and scene.new_span]
+    """[[end of the scene in the new video, how far ahead the old one is], ...], for the scenes that both have, or may have."""
+    tracks = []
+    for scene in found.scenes:
+        middle = sum(scene.new_span) / 2 if scene.new_span else -1
+        guess = found.guess(middle)
+        if guess is not None:
+            tracks.append([scene.new_span[1], whole_frames(guess - middle, fps)])
+        elif scene.old_span and scene.new_span:
+            tracks.append([scene.new_span[1], whole_frames(-scene.shift, fps)])
+    return tracks
 
 
 def number_spots(cards, seconds):

@@ -53,6 +53,7 @@ HOLD = 0.4             # cost of holding a picture for one step longer. Only a l
                        # be cheaper to turn a removed scene into the next one and then hold that for longer
 BROKEN = 0.7           # the same for a part of the new video that is known to be broken, such as a black scene. It is a
                        # little cheaper, because it more likely took the place of an old scene than a brand-new one did
+DOUBTFUL = 0.2         # next to a broken part, a scene this unlike its partner may be a new one that took the broken one's place
 STRICT = 3             # a held picture is the same picture, so there any difference counts this much more
 SHARP = 3              # weight of writing and other sharp detail, compared with brightness and colour
 FAINT = 64             # detail this faint does not count: a blank picture is not unlike another one with some noise
@@ -139,6 +140,8 @@ class Alignment(NamedTuple):
     note (str): why the pictures were not compared, or "".
     old_times (list[float | None]): for each picture of the new video, `rate` a second: seconds into the old video where
         the same scene is, or None if it does not have that scene. See old_time().
+    guesses (list[float | None]): the same for a broken part that lined up with nothing, though it may well have been a scene
+        of the old video. See guess().
     """
     moments: List[Moment]
     changes: List[Moment]
@@ -148,6 +151,7 @@ class Alignment(NamedTuple):
     note: str
     old_times: List[Optional[float]] = []
     rate: float = 1.0
+    guesses: List[Optional[float]] = []
 
     def covers(self, at) -> bool:
         """True if the new video was read as far as this. Only the first MAX_SECONDS are."""
@@ -160,6 +164,11 @@ class Alignment(NamedTuple):
         number = min(max(round(at * self.rate), 0), len(self.old_times) - 1)
         was, step = self.old_times[number], 1 / self.rate
         return None if was is None else round(max(was + min(max(at - number / self.rate, -step), step), 0), 3)
+
+    def guess(self, at) -> Optional[float]:
+        """Where the broken scene at `at` probably was in the old video, if old_time() finds nothing but may be wrong. Or None."""
+        number = round(at * self.rate)
+        return self.guesses[number] if 0 <= number < len(self.guesses) else None
 
 
 # ---------------------------------------------------------------- reading a video
@@ -598,6 +607,7 @@ class _Search:
         self.ends = [0, 0]  # how far each video has been covered
         path = line_up(self.old, self.new, self.broken)
         self.old_times = [None if i is None else i / self.old.rate for i in _old_numbers(path, self.new.count, self.cuts[1])]
+        self.guesses = self.guess_broken(path) if self.broken else []
         stretches = _stretches(path, self.old, self.new, self.cuts)
         self.in_both = [set(range(video.count)).difference(*(part[side] for matched, part in stretches if not matched))
                         for side, video in enumerate((self.old, self.new))]
@@ -616,6 +626,31 @@ class _Search:
         self.scenes = [Scene(kind or ("changed" if any(m in self.changes for m in moments) else "same"), old, new)
                        for kind, old, new, moments in self.parts]
         return self
+
+    def guess_broken(self, path):
+        """For each picture of the new video: seconds into the old one where a broken part may have been, or None.
+
+        If a new scene sits right next to a broken one, either of the two can be taken for the scene that was there. If the
+        new scene is, the broken one is left without a partner, as if the old video never had it. What gives it away is that
+        the new scene hardly looks like its partner.
+        """
+        partner = {j: i for i, j in path if i is not None and j is not None}
+        pieces, guesses = _pieces(range(self.new.count), self.cuts[1]), [None] * self.new.count
+        for number, (first, last) in enumerate(pieces):
+            piece = range(first, last + 1)
+            if self.broken.isdisjoint(piece) or any(self.old_times[j] is not None for j in piece):
+                continue
+            beside = []
+            for start, end in pieces[max(number - 1, 0):number] + pieces[number + 1:number + 2]:
+                pairs = [(partner[j], j) for j in range(start, end + 1) if j in partner]
+                unlike = sorted(_unlike(self.old, i, self.new, j) for i, j in pairs)
+                if pairs and unlike[len(pairs) // 2] > DOUBTFUL:
+                    beside.append((unlike[len(pairs) // 2], pairs[0][0], pairs[-1][0]))
+            if beside:
+                _, start, end = max(beside)
+                for j in piece:
+                    guesses[j] = round((start + (end - start) * (j - first) / max(last - first, 1)) / self.old.rate, 3)
+        return guesses
 
     def in_passing(self, moment):
         """True if a change could only be caught while something was sliding or fading."""
@@ -700,7 +735,7 @@ class _Search:
             place, frames, known = (side, at), self.frames(1 - side, at / video.rate), None
         same = known is not None and self.eye.signal(video, k, video, known) < 1 or any(
             self.eye.signal(video, k, frames, n) < 1 for n in range(frames.count))
-        self.hold = place, frames, k if same else known
+        self.hold = place, frames, k if same and known is None else known  # not the last one, or a slow fade passes in small steps
         return same
 
     def frames(self, side, at):
@@ -887,7 +922,7 @@ def _search(old_path, new_path, limit, **options):
         search = _Search(videos, size, rate, folder, **options).run()
         changes = sorted(search.changes, key=in_order) if search.judge else []
         return Alignment(search.choose(limit), changes, search.scenes,
-                         round(search.old.count / rate, 2), round(search.new.count / rate, 2), "", search.old_times, rate)
+                         round(search.old.count / rate, 2), round(search.new.count / rate, 2), "", search.old_times, rate, search.guesses)
 
 
 def sentence(moment) -> str:

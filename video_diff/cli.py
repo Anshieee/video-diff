@@ -16,7 +16,7 @@ except ImportError:  # Windows
     fcntl = None
 
 from . import __version__, pictures, report
-from .compare import before_is_a_guess, could_not_check, could_not_line_up, judge, looks_different, other_length, scenes_compared
+from .compare import before_is_a_guess, could_be_another_scene, could_not_check, could_not_line_up, judge, looks_different, other_length, scenes_compared
 from .measure import NoFile, look_at, measure
 from .scene_align import MAX_SECONDS, CannotAlign, align_videos, match_videos
 from .tools import BadFile, CannotCheck, Stopped, find_tools, helpers, say, stop_cleanly
@@ -45,7 +45,7 @@ class Parser(argparse.ArgumentParser):
     def error(self, message):
         if self.json:
             print_error(f"Could not check: {message}", None)
-        super().error(message)
+        super().error(printable(message))
 
 
 def print_error(reason, out):
@@ -249,8 +249,10 @@ def compare(args, out):
             matched, unknown = line_up(old, new, stretches)
             moments = pictures.placed(moments, matched)
             if not all(moment.sure for moment in moments):
-                unknown = unknown or f"only the first {MAX_SECONDS // 60} minutes are read"
-                result = before_is_a_guess(result, unknown)
+                if matched and all(moment.sure or matched.guess(moment.at) is not None for moment in moments):
+                    result = could_be_another_scene(result)
+                else:
+                    result = before_is_a_guess(result, unknown or f"only the first {MAX_SECONDS // 60} minutes are read")
             result["matched"] = matched
         else:
             found, why = line_up(old, new)
@@ -290,7 +292,7 @@ def run(args):
             result, old, new, saved = compare(args, out)
         except Exception as problem:  # always leave a result behind, never only a traceback
             if not isinstance(problem, CannotCheck):
-                say(f"ERROR: {type(problem).__name__}: {problem}", sys.stderr)
+                say(printable(f"ERROR: {type(problem).__name__}: {problem}"), sys.stderr)
             reason = str(problem) if isinstance(problem, CannotCheck) else "Could not check: video-diff itself hit an error."
             result, old, new, saved = {**could_not_check(reason), "moments": []}, None, None, []
 
@@ -334,7 +336,7 @@ def start(args):
     except OSError as problem:
         reason = f"Could not check: the results folder cannot be used ({problem.strerror}): '{args.out}'."
     except Exception as problem:
-        say(f"ERROR: {type(problem).__name__}: {problem}", sys.stderr)
+        say(printable(f"ERROR: {type(problem).__name__}: {problem}"), sys.stderr)
         reason = "Could not check: video-diff itself hit an error while it saved the results."
     if args.json:
         print_error(reason, args.out)

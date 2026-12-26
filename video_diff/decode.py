@@ -13,6 +13,8 @@ COPY_UP_TO = 600  # seconds: small copies of longer videos would take a lot of m
 # Small copies, two pictures a second, for comparing two videos.
 FROM_ZERO = "setpts=PTS-STARTPTS"
 GRAY = f"{FROM_ZERO},fps=2,scale=320:-2,format=gray"                       # clear changes
+# Only the colours, all equally bright. In grey, a title that goes from cyan to pink can stay exactly the same.
+COLOUR = f"{FROM_ZERO},fps=2,scale=320:-2:out_range=tv,format=yuv420p,lut=y=128"
 BLOCKS = f"{FROM_ZERO},fps=2,scale=32:32:flags=area,format=yuv444p"        # soft changes over a large area
 THUMBS = f"{FROM_ZERO},fps=2,scale=18:32,format=gray,trim=duration={COPY_UP_TO}"  # which moments look least alike
 THUMB_SIZE = 18 * 32
@@ -45,6 +47,8 @@ def play(video, jobs, folder, seconds=0, at=None):
                      folder=folder, seconds=2 * seconds)
     except OSError as error:
         raise CannotCheck(f"temporary files cannot be saved ({error.strerror}).")
+    if result.returncode in (-9, -15):  # someone stopped ffmpeg, such as a computer without enough memory. Nor is that
+        raise CannotCheck("ffmpeg was stopped before it was finished. Is there enough free memory?")
     if result.returncode and "No space left on device" in result.stderr:  # that is not the video's fault
         raise CannotCheck("temporary files cannot be saved (No space left on device).")
     return result
@@ -64,6 +68,8 @@ class Frames:
         return self.count
 
     def __iter__(self):
+        if not len(self):  # there may be no file at all, if ffmpeg crashed right away
+            return
         with self.path.open("rb") as file:
             for _ in range(len(self)):
                 yield file.read(self.size)
@@ -117,6 +123,7 @@ def copy_jobs(seconds):
     jobs = [("0:V:0", THUMBS, ("-f", "rawvideo", "thumbs"))]
     if seconds <= COPY_UP_TO:
         jobs += [("0:V:0", GRAY, ("-c:v", "ffv1", "-f", "nut", "gray")),
+                 ("0:V:0", COLOUR, ("-c:v", "ffv1", "-f", "nut", "colour")),
                  # Not ffv1 for these: it changes the colours of a video with full range colours a little.
                  ("0:V:0", BLOCKS, ("-c:v", "rawvideo", "-f", "nut", "blocks"))]
     return jobs

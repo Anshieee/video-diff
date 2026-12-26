@@ -1,4 +1,7 @@
 """Tests of the files around the code: the demo, the workflows and the instructions."""
+import base64
+import hashlib
+import html
 import json
 import os
 import re
@@ -11,7 +14,8 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
-from video_diff import cli, tools  # noqa: E402
+import video_diff  # noqa: E402
+from video_diff import cli, compare, report, tools  # noqa: E402
 
 WORKFLOWS = {path.name: path.read_text(encoding="utf-8") for path in sorted((REPO / ".github/workflows").glob("*.y*ml"))}
 WORKFLOW = WORKFLOWS["check.yml"]
@@ -189,6 +193,35 @@ class Instructions(unittest.TestCase):
                 [*git, "rev-parse", "--is-shallow-repository"], capture_output=True, text=True).stdout.strip() == "false":
             found = subprocess.run([*git, "show", f"{versions[0]}:.github/workflows/check.yml"], capture_output=True, text=True)
             self.assertEqual(0, found.returncode, "there is no such version")
+
+    def test_every_picture_in_the_docs_exists_and_is_used(self):
+        texts = [(REPO / "README.md", (REPO / "README.md").read_text(encoding="utf-8"), r"!\[[^\]]+\]\(([^)]+)\)"),
+                 (REPO / "docs/showcase.html", (REPO / "docs/showcase.html").read_text(encoding="utf-8"), r'<img[^>]* src="([^"]+)" [^>]*alt="[^"]+')]
+        used = {(path.parent / name).resolve() for path, text, pattern in texts for name in re.findall(pattern, text)}
+        self.assertEqual(sorted((REPO / "docs").resolve().glob("*.jpg")), sorted(used))
+        self.assertEqual(3, len(used))
+
+    def test_the_showcase_loads_nothing_from_elsewhere(self):
+        text = (REPO / "docs/showcase.html").read_text(encoding="utf-8")
+        policy = re.search(r'http-equiv="Content-Security-Policy" content="([^"]+)"', text)[1]
+        self.assertTrue(policy.startswith("default-src 'none'; img-src 'self'; "), policy)
+        for tag in ("style", "script"):
+            body, = re.findall(rf"<{tag}>(.*?)</{tag}>", text, re.S)
+            self.assertIn(f"{tag}-src 'sha256-{base64.b64encode(hashlib.sha256(body.encode()).digest()).decode()}'", policy, "or the browser drops it")
+        self.assertNotRegex(text, r"""<(?:link|iframe|object|embed|base|form)\b|@import|url\(|\son\w+=|\sstyle=|(?:src|srcset|data)=["']?(?:\w+:|//)""")
+        self.assertEqual([], [link for link in re.findall(r'href="([^"]+)"', text)
+                              if not link.startswith(("https://github.com/kc975/video-diff", "https://docs.astral.sh/uv/"))])
+
+    def test_the_showcase_has_what_the_tool_says_now(self):
+        """The page is made by demo/showcase.py. Run that again if the fields of the JSON changed."""
+        text = (REPO / "docs/showcase.html").read_text(encoding="utf-8")
+        shown = [json.loads(html.unescape(re.sub(r"</?span[^>]*>", "", each)))
+                 for each in re.findall(r'<pre class="data"[^>]*><code>(.*?)</code>', text, re.S)]
+        self.assertEqual([("fail", ["black"]), ("changed", []), ("changed", []), ("fail", ["no_audio"])],
+                         [(each["status"], [problem["id"] for problem in each["new_problems"]]) for each in shown])
+        fields = list(report.summary({**compare.could_not_check("x"), "moments": []}, None, None, [], None, None))
+        for each in shown:
+            self.assertEqual((fields, video_diff.__version__), (list(each), each["video_diff"]))
 
     def test_nothing_is_left_to_do_in_the_docs(self):
         for name in ("README.md", "SKILL.md"):

@@ -15,7 +15,7 @@ from urllib.parse import unquote
 
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
-from video_diff import checker, cli, compare, measure, pictures, report, words  # noqa: E402
+from video_diff import checker, cli, compare, decode, measure, page, pictures, report, words  # noqa: E402
 
 COLORS = ("0x1d2b64", "0xffd95c", "0x6a2a80", "0x9ff0d8")
 SCENE = 2  # seconds
@@ -88,6 +88,16 @@ class Wording(unittest.TestCase):
             self.assertEqual(words.span(*stretch), says)
         self.assertEqual(words.clocks(3.5, 4), ["0:03.5", "0:04.0"])
 
+    def test_the_frame_rate_is_only_named_if_it_really_changed(self):
+        for was, now, says in ((30, 24, "The frame rate changed from 30 to 24 fps."), (29.97, 60, "The frame rate changed from 29.97 to 60 fps."),
+                               (30, 29.97, ""), (24, 23.976, ""), (30, 30, ""), (None, 30, ""), (30, None, "")):
+            self.assertEqual(says, compare.rate_change({"fps": was}, {"fps": now}))
+        plain = {"path": Path("x.mp4"), "seconds": 8.0, "width": 180, "height": 320, "ratio": 0.5625, "problems": {}, "checks": [], "fps": 30.0}
+        result = compare.judge(plain, dict(plain, fps=24.0))
+        self.assertEqual(("ok", "Nothing got worse. The frame rate changed from 30 to 24 fps."), (result["status"], result["verdict"]))
+        verdict = compare.looks_different(result, plain, dict(plain, fps=24.0), [2.0], 1)["verdict"]
+        self.assertTrue(verdict.endswith("so check the picture. The frame rate changed from 30 to 24 fps."), verdict)
+
     def test_a_video_whose_pixels_are_stretched(self):
         plain = {"path": Path("x.mp4"), "seconds": 8.0, "width": 180, "height": 320, "ratio": 0.5625, "problems": {}, "checks": []}
         verdict = compare.judge(plain, dict(plain, ratio=1.125))["verdict"]
@@ -135,7 +145,7 @@ class TinyNumbers(unittest.TestCase):
                 mock.patch.object(pictures, "grab") as grab:
             self.assertEqual(pictures.biggest_changes(self.VIDEO, self.VIDEO), [])
         grab.assert_not_called()
-        self.assertEqual(ran.call_count, 2, "one look for clear changes and one for soft ones, then it should stop")
+        self.assertEqual(ran.call_count, 3, "a look at brightness, colour and soft changes, then it should stop")
 
 
 class YellowBox(unittest.TestCase):
@@ -308,6 +318,52 @@ class EndToEnd(unittest.TestCase):
         self.assertRegex(comment, r"at 0:0[23]")
         with mock.patch.object(pictures, "SOFT_SHARE", 2):  # without the soft check this change would be missed
             self.assertIn("Nothing got worse", self.check(self.video("good"), warmer)[1])
+
+    def titled(self, name, colour, *words, seconds=6):
+        """A dark video with a small title in this colour from 0:02 to 0:04, over a moving picture with strong colours."""
+        path = self.work / f"title-{name}.mp4"
+        title = ",".join(f"drawbox=x={60 + 30 * n}:y=250:w=18:h=36:color={colour}:t=fill:enable='between(t,2,4)'" for n in range(8))
+        subprocess.run(["ffmpeg", "-v", "error", "-nostdin", "-y", "-f", "lavfi", "-i", f"color=0x101428:s=360x640:r=30:d={seconds}",
+                        "-f", "lavfi", "-i", f"testsrc2=s=360x120:r=30:d={seconds}", "-f", "lavfi", "-i", f"sine=d={seconds}", "-filter_complex",
+                        f"[0][1]overlay=y=500,{title}", "-c:v", "libx264", "-preset", "veryfast", "-c:a", "aac", *words, str(path)], check=True)
+        return path
+
+    def test_a_title_in_another_colour_of_the_same_brightness_is_found(self):
+        """In grey, this cyan and this pink are the same. The title covers 2% of the picture, too little for the soft check."""
+        cyan, pink = self.titled("cyan", "0x22D3EE"), self.titled("pink", "0xFF6FB0")
+        old, new = map(measure.measure, (cyan, pink))
+        gray = [(path, decode.GRAY, 6) for path in (cyan, pink)]
+        self.assertLess(max(pictures.clear_changes(*gray).values()), pictures.CHANGED_SHARE, "not the same brightness")
+        found = pictures.biggest_changes(old, new)
+        self.assertEqual(1, len(found))
+        self.assertTrue(2 <= found[0] <= 4, found)
+        self.assertEqual(found, pictures.biggest_changes({**old, "copies": {}}, {**new, "copies": {}}), "without the small copies")
+        code, comment, result = self.check(cyan, pink)
+        self.assertEqual((code, result["status"], len(result["pictures"])), (0, "changed", 1))
+        self.assertIn(page.BOX_NOTE, comment)
+
+    def test_strong_colours_saved_again_are_not_a_change(self):
+        """Saving a video again blurs colours more than brightness, most of all at the edges."""
+        first = measure.measure(self.titled("sharp", "0xFF2020", "-crf", "16"))
+        for name, words in (("small", ("-crf", "34")), ("blurry", ("-crf", "30", "-preset", "ultrafast")), ("full", ("-pix_fmt", "yuv444p", "-crf", "30"))):
+            with self.subTest(name):
+                again = measure.measure(self.titled(name, "0xFF2020", *words))
+                self.assertEqual([], pictures.biggest_changes(first, again))
+                found = pictures.colour_changes(*((video["path"], decode.COLOUR, 6) for video in (first, again)))
+                self.assertEqual(12, len(found))
+                self.assertLess(max(found.values()), pictures.COLOUR_SHARE / 2, "too close to an alarm")
+
+    def test_another_frame_rate_is_named(self):
+        """Cuts land on other frames then, which looks like a changed scene if nobody says why."""
+        slower = self.work / "24.mp4"
+        subprocess.run(["ffmpeg", "-v", "error", "-nostdin", "-y", "-i", str(self.video("good")), "-r", "24", "-c:v", "libx264",
+                        "-preset", "ultrafast", "-c:a", "copy", str(slower)], check=True)
+        code, comment, result = self.check(self.video("good"), slower)
+        says = f"The frame rate changed from {result['old']['fps']:g} to 24 fps."
+        self.assertEqual((0, 24), (code, result["new"]["fps"]))
+        for text in (result["verdict"], comment, self.printed):
+            self.assertIn(says, text)
+        self.assertNotIn("frame rate changed", self.check(self.video("good"), self.video("black"))[1])
 
     def test_same_picture_saved_again_shows_nothing(self):
         again = self.work / "again.mp4"

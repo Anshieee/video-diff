@@ -177,6 +177,19 @@ class NothingChanged(Videos):
         self.assertEqual("changed", changed.kind)
         self.assertTrue(1.9 < changed.new_at < 4.5)
 
+    def test_a_slow_fade_in_a_held_picture_does_not_pass_in_small_steps(self):
+        """Such as a price that fades in at the end. Each picture is nearly the same as the last one, but not as the first.
+
+        Known limit: many of these are still missed, such as in a wide video. The README says so.
+        """
+        moving, new = self.folder / "before-hold.mp4", self.folder / "hold-and-fade.mp4"
+        ffmpeg("-f", "lavfi", "-i", "testsrc2=s=360x640:r=30:d=4", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", moving)
+        ffmpeg("-i", moving, "-f", "lavfi", "-i", "color=white:s=44x44:r=30:d=9,format=yuva420p,fade=in:st=5:d=4:alpha=1", "-filter_complex",
+               "[0]tpad=stop_mode=clone:stop_duration=5[a];[a][1]overlay=x=20:y=20", "-c:v", "libx264", "-preset", "ultrafast", "-crf", 18, new)
+        moments = align_videos(moving, new).moments
+        self.assertTrue(moments)
+        self.assertTrue(all(moment.new_at > 5 for moment in moments), moments)
+
     def test_heavy_compression(self):
         for size in (SIZE, (360, 640)):
             with self.subTest(size=size):

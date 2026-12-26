@@ -26,7 +26,9 @@ You need Python 3.9 or newer, and ffmpeg. There is nothing else to install.
 
    The ones in `tests/test_in_browser.py` need Chrome and are skipped without it.
 
-4. Open a pull request. GitHub runs the same tests on three versions of ffmpeg.
+4. Changed what the tool says or draws? Run `python3 demo/showcase.py`. It makes the pictures and the page in `docs/` again.
+5. Changed `check.yml` or anything in `video_diff/`? The recipes name one exact commit, so they still run the old code, and a test fails until you move them. Commit your change first. Then put that commit's number in the README and `.github/workflows/video-diff.yml`, run `python3 demo/showcase.py`, and commit that too. Don't squash the two, or the number stops existing.
+6. Open a pull request. GitHub runs the same tests on three versions of ffmpeg.
 
 | File | What is in it |
 |---|---|

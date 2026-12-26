@@ -238,7 +238,7 @@ def scan_picture(video, stream, seconds, folder):
     black = gaps(black_stretches(brightest, times, seconds), seconds)
     rest = {"damaged": damaged, "errors": count_errors(result.stderr),
             "black": [black_parts(folder / name, BLACK_MIN) for name in ("black.txt", "almost.txt")],
-            "copies": {path.name: path.read_bytes() for path in (folder / name for name in ("gray", "blocks", "thumbs"))
+            "copies": {path.name: path.read_bytes() for path in (folder / name for name in ("gray", "colour", "blocks", "thumbs"))
                        if path.exists() and path.stat().st_size}}
     return gaps(frozen, seconds), at, stops, black, (copies, times), samples, rest
 

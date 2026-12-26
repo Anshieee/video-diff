@@ -8,6 +8,7 @@ GREW = 1.0           # a stretch this much longer than before has got worse
 WENT_DARK = 0.25     # an almost black part is worth a look if it kept less than this share of what was visible
 TOO_SHORT = 3.0      # a new video under this many seconds is a stopped render, if the old one was longer
 LENGTH_CHANGED = 0.25  # seconds
+RATE_CHANGED = 0.01    # 30 and 29.97 frames a second look the same
 ALWAYS_BROKEN = ("black", "cutoff")  # a failure even without an old video. No sound or black bars can be on purpose
 ORDER = ("black", "almost_black", "bars", "no_audio", "too_short", "cutoff", "shape", "picture_ends", "flicker",
          "strip_top", "strip_bottom", "strip_left", "strip_right", "frozen", "silence", "quiet", "clipping")
@@ -164,7 +165,7 @@ def looks_different(result, old, new, times, pictures):
     look = f"check the {'picture' if pictures == 1 else 'pictures'}" if pictures else (
         "look at " + " and ".join(filter(None, [", ".join(clocks(*times)[:-1]), clocks(*times)[-1]])))
     if result["groups"]["new"]:  # such as lost sound, which is worse, so that stays the headline
-        return {**result, "verdict": f"{result['verdict']} The picture changed too, so {look}."}
+        return {**result, "verdict": f"{result['verdict']} The picture changed too, so {look}. {rate_change(old, new)}".strip()}
     verdict = (f"The video looks different. No problem was found automatically, so {look}. "
                f"{extra_notes(result['groups'], old, new)}").strip()
     return {**result, "status": "changed", "verdict": verdict}
@@ -181,7 +182,7 @@ def scenes_compared(result, old, new, found, pictures, longest):
               "compared_seconds": min(seconds, longest)}
     if result["groups"]["new"]:
         more = f" The picture changed too, so {look}watch it once." if found.changes else ""
-        return {**result, "verdict": result["verdict"] + more}
+        return {**result, "verdict": f"{result['verdict']}{more} {rate_change(old, new)}".strip()}
     kinds = [scene.kind for scene in found.scenes]
     counts = [plural(kinds.count(kind), f"{kind} scene") for kind in ("added", "removed", "changed") if kind in kinds]
     lead = f"The video looks different: {', '.join(counts)}" if counts else "Timing only: no scene looks different"
@@ -203,9 +204,23 @@ def before_is_a_guess(result, why):
                               f"scene: {why.rstrip('.')}."}
 
 
+def could_be_another_scene(result):
+    """The same if the scenes were lined up, but a new scene next to the broken one could have taken its place in the old video."""
+    return {**result, "note": "There is a new scene right next to the broken one, so it is not certain which old scene broke. "
+                              "The picture before may be of another scene."}
+
+
 def could_not_check(reason):
     return {"status": "error", "exit_code": 2, "verdict": reason, "note": "",
             "groups": {"new": [], "fixed": [], "existing": []}}
+
+
+def rate_change(old, new):
+    """Say so if the frame rate changed, or "". A few cuts can then be one frame later, which looks like a changed scene."""
+    was, now = old.get("fps"), new.get("fps")
+    if not was or not now or abs(was / now - 1) <= RATE_CHANGED:
+        return ""
+    return f"The frame rate changed from {was:g} to {now:g} fps."
 
 
 def extra_notes(groups, old, new):
@@ -214,6 +229,8 @@ def extra_notes(groups, old, new):
         notes.append("No longer a problem: " + "; ".join(sentence(p) for p in groups["fixed"]) + ".")
     if other_length(old, new):
         notes.append(f"Length changed from {clock(old['seconds'], True)} to {clock(new['seconds'], True)}.")
+    if rate_change(old, new):
+        notes.append(rate_change(old, new))
     if groups["existing"]:
         notes.append(f"({plural(len(groups['existing']), 'older problem')} still there.)")
     return " ".join(notes)

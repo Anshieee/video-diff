@@ -12,7 +12,9 @@ video-diff old.mp4 new.mp4 --page
    Look at: 0:06.2 (black 0:05.0 - 0:07.5)
 ```
 
-![The old video shows a heart at 6 seconds. The new one is black.](docs/example.jpg)
+![The old video shows a heart at 6 seconds. The new one is black.](docs/example-black.jpg)
+
+**More examples:** open [`docs/showcase.html`](docs/showcase.html) from a copy of this repository in your browser. It has four real results to click through. Every picture and message in it was made by the tool itself.
 
 It compares two renders of the same video and tells you what got worse. Problems the old video already had are not reported as new. It runs on your computer with Python and ffmpeg: no AI, no account, no upload.
 
@@ -289,22 +291,28 @@ jobs:
 
 ## Honest limits
 
-- **It finds technical breakage, not wrong content.** A wrong caption, the wrong clip or text that runs off the screen passes. When the picture changed you get before/after pictures from up to three scenes, and you have to look at them. Very small changes may be missed.
+- **It finds technical breakage, not wrong content.** A wrong caption, the wrong clip or text that runs off the screen passes. When the picture changed you get before/after pictures from up to three scenes, and you have to look at them. Small changes, such as a line of small text, may be missed. So "Nothing got worse" does not prove that nothing changed.
 - **It doesn't compare what you hear.** It notices sound that is missing, silent, very quiet or too loud. It does not notice the wrong music or a changed voice.
 - **A different length does not fail,** unless the new video is suddenly under 3 seconds long.
 - **Lining up scenes after a length change can go wrong.** It found all 26 known changes in 29 test pairs cut together from real renders, without a false alarm. But its limits were adjusted on those same videos, so expect mistakes on yours. Watch the video once, because:
   - Anything shorter than half a second, such as a flash, counts as part of a transition and is not reported.
-  - Something cut out of a scene that is otherwise the same only counts as timing, even if a word was only visible there. The same goes for a small detail that is only in the part that got longer.
+  - Something cut out of a scene that is otherwise the same only counts as timing, even if a word was only visible there. The same goes for something that appears in the part that got longer, if it is small, or fades in slowly while the picture is held. Then it can say "Timing only".
   - A scene that moved to another place shows up as removed there and added here.
   - Two scenes with the same layout and other words can be mixed up. After a complete redesign, the pairs mean little.
   - A progress bar or page number that depends on the length makes every scene "changed".
   - A video that also changed shape, such as from 16:9 to 9:16, is not lined up. That fails anyway.
   - Only the first 20 minutes are compared, and videos over a minute are looked at less closely.
+- **Another frame rate** can move a cut by a frame, so scenes can look changed when only their timing did. The message says when the frame rate changed.
 - **If the length stayed the same, scenes are compared by time.** With a new intro and an equally long cut elsewhere, every scene looks changed.
 - **A deliberate black pause** of half a second or more in the middle fails the first time it appears.
 - **When the length changes, problems such as silence are matched by how long they last.** A new one of the same length can be mistaken for an old one.
 - **The limits were tuned on vertical videos.** Other shapes work, because the old video is the standard, but they were tested less.
-- **It has had little testing on real projects.** An earlier version ran on real faults from seven public projects. Those faults also helped to shape the rules, so they prove little. It caught lost sound and black scenes, and missed text that ran off the screen. On 13 harmless-looking changes that really altered a video, it raised one false warning, blocked nothing, and missed one real mistake (white text on white).
+- **Meant to change the shape?** Going from wide to vertical, for example, fails the check once. Dark designs can get a false warning that a scene went almost black.
+- **How it did on real projects:**
+  - **Ordinary changes:** we ran it on 168 before/after pairs from real commits in public projects. In 79 of them the video really changed. It blocked one good change (a deliberate switch from wide to vertical) and gave four warnings, two of them false alarms on dark designs.
+  - **Mistakes in those changes:** three of the commits had a real mistake, such as cut-off text. It did not name any of them, but its pictures show all three.
+  - **Known breakages:** it named 6 of 8 that really happened in public projects. Three of the six only got a warning, which does not fail the check. Those breakages helped shape the rules, so expect less on yours.
+  - **Sound:** only 3 of the 79 changed videos had sound you can hear, so false alarms about sound are hardly tested.
 - **No outside developer has used it yet.** If you do, please [say how it went](https://github.com/kc975/video-diff/issues).
 
 ## Where the checks come from

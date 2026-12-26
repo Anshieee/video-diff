@@ -82,6 +82,24 @@ def black(**more):
                 [(5.0, "BLACK 0:04 - 0:06")], [("before-after-1.jpg", "Before and after at 0:05.0: black 0:04 - 0:06")])
 
 
+class Terminal(unittest.TestCase):
+    def test_a_name_cannot_send_codes_to_the_terminal(self):
+        """A colour, a new window title or a jump to another line could hide a failure or fake a pass."""
+        for code in ("\x1b[2J\x1b[31m", "\x1b]0;title\x07", "\x9b1A", "\r", "\b\b", "\x7f", "\u202e"):
+            name = f"a{code}b.mp4"
+            with self.subTest(name):
+                broken = video(name, problems=[problem("black", stretches=[[4.0, 6.0]], text=f"{name} is black"),
+                                               problem("silence", "WARN", [[1, 2]], f"{name} is silent")])
+                result = {**compare.judge(video(name), broken), "moments": [(5.0, "BLACK 0:04 - 0:06", "FAIL")], "note": f"{name} is odd.",
+                          "lines": [f"{name} moved"]}
+                text = report.terminal_text(result, video(name), broken, [("before-after-1.jpg", "x")], FOLDER / name, "p.html", "comment.md")
+                self.assertEqual([], [c for c in text if not c.isprintable() and c != "\n"])
+                self.assertEqual(10, text.count("b.mp4"), "the rest of the name is still there")
+                data = report.summary(result, video(name), broken, [], None, None)
+                for shown in (data["note"], data["verdict"], data["old"]["file"], data["new"]["file"]):
+                    self.assertTrue(shown.isprintable(), shown)
+
+
 class Results(unittest.TestCase):
     def test_clean(self):
         found = make(video("old.mp4"), video())

@@ -185,7 +185,7 @@ class PlayedOnce(unittest.TestCase):
         for name, look in looks.items():
             with self.subTest(name):
                 new = measure.measure(self.make(f"{name}.mp4", look, "-crf", "26"))
-                self.assertEqual(sorted(new["copies"]), ["blocks", "gray", "thumbs"])
+                self.assertEqual(sorted(new["copies"]), ["blocks", "colour", "gray", "thumbs"])
                 moments = pictures.biggest_changes(old, new)
                 self.assertEqual(moments, pictures.biggest_changes(without, {**new, "copies": {}}))
                 self.assertEqual(bool(moments), name != "none")

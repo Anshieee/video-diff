@@ -1,0 +1,527 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self'; style-src 'sha256-Q48b/8repevwnqnQf26NteFClwPcdmwyOYdgqsD0wp4='; script-src 'sha256-6zg4HLN0cgaqQRDC80y8cng4hOcmMD9DhxkkO2iwqCw='; base-uri 'none'; form-action 'none'">
+<title>video-diff: see what broke in your video</title>
+<meta name="description" content="Four real before/after comparisons of a video, with the pull request comment and the JSON that video-diff made.">
+<style>
+:root { color-scheme: dark; --night: #15132e; --deep: #0e0c22; --plum: #221f45; --line: #3b3769; --text: #eceaf8; --soft: #aca8cf;
+  --box: #ffd60a; --fail: #ff7d86; --look: #6fd8f2; --code: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace }
+* { box-sizing: border-box }
+[hidden] { display: none !important }
+html { scroll-behavior: smooth }
+body { margin: 0; background: var(--night); color: var(--text); font: 16px/1.55 "Avenir Next", Avenir, "Segoe UI Variable Text", "Segoe UI", "Noto Sans", sans-serif }
+body > * { max-width: 1240px; margin-inline: auto; padding-inline: 28px }
+a { color: inherit; text-underline-offset: 3px } p { margin: 0 }
+:focus-visible { outline: 3px solid var(--look); outline-offset: 3px }
+code, pre { font-family: var(--code) } code { font-size: .9em }
+.bar { display: flex; justify-content: space-between; gap: 16px; padding-block: 20px; font-weight: 600 }
+.hero { padding-block: 40px 34px }
+h1 { margin: 0 0 22px } h1 svg { display: block; width: min(100%, 820px); fill: var(--text) }
+h1 .narrow { display: none } h1 .narrow svg + svg { margin-top: 5% } .hero p { max-width: 62ch; font-size: 19px; color: var(--soft) }
+
+.picker { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px }
+.picker button { font: inherit; text-align: left; color: var(--soft); background: var(--plum); border: 0; padding: 14px 16px 13px; cursor: pointer;
+  display: flex; flex-direction: column; gap: 2px; justify-content: space-between }
+.picker button:hover { color: var(--text) } .picker b { font-weight: 600; font-size: 17px; line-height: 1.3; color: var(--text) }
+.picker [aria-selected=true] { box-shadow: 0 0 0 3px var(--deep), 0 0 0 7px var(--box), 0 0 0 10px var(--deep) }  /* the box video-diff draws */
+.fails { color: var(--fail) } .looks { color: var(--look) }
+
+.example { padding-block: 34px 8px } .example > h2 { font-size: 26px; line-height: 1.25; margin: 0 0 6px; font-weight: 600 }
+.example > p { max-width: 74ch; color: var(--soft) }
+.sides { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 6fr); gap: 28px; margin-top: 24px; align-items: start }
+.shown { margin: 0 } .shown img { display: block; width: 100%; height: auto; background: #202226 }
+figcaption { margin-top: 10px; font-size: 14.5px; color: var(--soft) }
+.wide .sides { grid-template-columns: minmax(0, 1fr) } .wide .answer { max-width: 820px }
+.sound { background: var(--deep); padding: 22px 24px 26px } .sound p { font-weight: 600; margin-bottom: 6px } .sound svg { display: block; width: 100%; fill: var(--look) }
+.sound svg + p { margin-top: 18px } .sound .none { fill: var(--fail) }
+
+.answer h3 { font-size: 17px; font-weight: 600; margin: 0 0 10px } .js .answer h3 { display: none }
+.answer > div + div { margin-top: 24px } .js .answer > div + div { margin-top: 0 }
+.kinds { display: none; gap: 24px; margin-bottom: 14px } .js .kinds { display: flex }
+.kinds button { font: inherit; font-weight: 600; color: var(--soft); background: none; border: 0; border-bottom: 3px solid transparent; padding: 4px 0 6px; cursor: pointer }
+.kinds button:hover { color: var(--text) } .kinds [aria-selected=true] { color: var(--text); border-color: var(--text) }
+.comment, pre { background: var(--deep); border: 1px solid var(--line); border-radius: 6px }
+.comment { overflow-wrap: anywhere } .comment > p:first-child { padding: 10px 18px; border-bottom: 1px solid var(--line); color: var(--soft); font-size: 14.5px }
+.body { padding: 16px 18px 18px; display: grid; gap: 14px; grid-template-columns: minmax(0, 1fr) } .body h4 { font-size: 19px; line-height: 1.35; margin: 0; padding-bottom: 8px; border-bottom: 1px solid var(--line) }
+.body ul { margin: 0; padding-left: 22px } .body img { display: block; width: min(100%, 300px); height: auto }
+.body .half { aspect-ratio: 1; object-fit: cover; object-position: left } .body .half.second { object-position: right }
+summary { cursor: pointer } details > * + * { margin-top: 12px } .table { overflow-x: auto; overflow-wrap: normal }
+table { border-collapse: collapse; font-size: 14.5px } th, td { border: 1px solid var(--line); padding: 5px 11px; text-align: left; vertical-align: top }
+pre { margin: 0; padding: 16px 18px; font-size: 13.5px; line-height: 1.6; overflow: auto } pre.data { max-height: 560px }
+.name { color: #b9b2ff } .words { color: #9fe3c0 } .other { color: #ffc48a }
+
+.run { margin-top: 44px; padding-block: 40px 48px } .run > h2 { font-size: 26px; line-height: 1.25; margin: 0 0 22px; font-weight: 600 }
+.ways { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 6fr); gap: 28px; align-items: start }
+.ways h3 { font-size: 17px; margin: 0 0 4px; font-weight: 600 } .ways p { color: var(--soft); margin-bottom: 14px }
+.copy button { display: none; margin-top: 10px; font: inherit; font-weight: 600; color: var(--deep); background: var(--text); border: 0; border-radius: 4px;
+  padding: 6px 16px; cursor: pointer }
+.js .copy button { display: block } .copy button:hover { background: #fff } .copy + p { margin: 16px 0 0 }
+.copy pre { white-space: pre-wrap; overflow-wrap: anywhere }
+footer { padding-block: 24px 48px; color: var(--soft); font-size: 14.5px } footer p { max-width: 80ch }
+@media (max-width: 860px) { .sides, .ways { grid-template-columns: minmax(0, 1fr) } .picker { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px } }
+@media (max-width: 560px) { body > * { padding-inline: 18px } .hero { padding-block: 22px 28px } .hero p { font-size: 17px } h1 .narrow { display: block } h1 .broad { display: none }
+  .picker b { font-size: 16px } .picker button { padding: 12px } .example > h2, .run > h2 { font-size: 23px } }
+@media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto } }
+</style></head><body>
+<!-- Made by demo/showcase.py. Change that file, not this one. -->
+<header class="bar"><span>video-diff</span><a href="https://github.com/kc975/video-diff">Code and install guide</a></header>
+<div class="hero"><h1 aria-label="Did the video break?"><span class="broad"><svg viewBox="0 0 119 7" aria-hidden="true"><path d="M0 0h1v1h-1zM1 0h1v1h-1zM2 0h1v1h-1zM3 0h1v1h-1zM0 1h1v1h-1zM4 1h1v1h-1zM0 2h1v1h-1zM4 2h1v1h-1zM0 3h1v1h-1zM4 3h1v1h-1zM0 4h1v1h-1zM4 4h1v1h-1zM0 5h1v1h-1zM4 5h1v1h-1zM0 6h1v1h-1zM1 6h1v1h-1zM2 6h1v1h-1zM3 6h1v1h-1zM7 0h1v1h-1zM8 0h1v1h-1zM9 0h1v1h-1zM8 1h1v1h-1zM8 2h1v1h-1zM8 3h1v1h-1zM8 4h1v1h-1zM8 5h1v1h-1zM7 6h1v1h-1zM8 6h1v1h-1zM9 6h1v1h-1zM12 0h1v1h-1zM13 0h1v1h-1zM14 0h1v1h-1zM15 0h1v1h-1zM12 1h1v1h-1zM16 1h1v1h-1zM12 2h1v1h-1zM16 2h1v1h-1zM12 3h1v1h-1zM16 3h1v1h-1zM12 4h1v1h-1zM16 4h1v1h-1zM12 5h1v1h-1zM16 5h1v1h-1zM12 6h1v1h-1zM13 6h1v1h-1zM14 6h1v1h-1zM15 6h1v1h-1zM24 0h1v1h-1zM25 0h1v1h-1zM26 0h1v1h-1zM27 0h1v1h-1zM28 0h1v1h-1zM26 1h1v1h-1zM26 2h1v1h-1zM26 3h1v1h-1zM26 4h1v1h-1zM26 5h1v1h-1zM26 6h1v1h-1zM30 0h1v1h-1zM34 0h1v1h-1zM30 1h1v1h-1zM34 1h1v1h-1zM30 2h1v1h-1zM34 2h1v1h-1zM30 3h1v1h-1zM31 3h1v1h-1zM32 3h1v1h-1zM33 3h1v1h-1zM34 3h1v1h-1zM30 4h1v1h-1zM34 4h1v1h-1zM30 5h1v1h-1zM34 5h1v1h-1zM30 6h1v1h-1zM34 6h1v1h-1zM36 0h1v1h-1zM37 0h1v1h-1zM38 0h1v1h-1zM39 0h1v1h-1zM40 0h1v1h-1zM36 1h1v1h-1zM36 2h1v1h-1zM36 3h1v1h-1zM37 3h1v1h-1zM38 3h1v1h-1zM39 3h1v1h-1zM36 4h1v1h-1zM36 5h1v1h-1zM36 6h1v1h-1zM37 6h1v1h-1zM38 6h1v1h-1zM39 6h1v1h-1zM40 6h1v1h-1zM48 0h1v1h-1zM52 0h1v1h-1zM48 1h1v1h-1zM52 1h1v1h-1zM48 2h1v1h-1zM52 2h1v1h-1zM48 3h1v1h-1zM52 3h1v1h-1zM48 4h1v1h-1zM52 4h1v1h-1zM49 5h1v1h-1zM51 5h1v1h-1zM50 6h1v1h-1zM55 0h1v1h-1zM56 0h1v1h-1zM57 0h1v1h-1zM56 1h1v1h-1zM56 2h1v1h-1zM56 3h1v1h-1zM56 4h1v1h-1zM56 5h1v1h-1zM55 6h1v1h-1zM56 6h1v1h-1zM57 6h1v1h-1zM60 0h1v1h-1zM61 0h1v1h-1zM62 0h1v1h-1zM63 0h1v1h-1zM60 1h1v1h-1zM64 1h1v1h-1zM60 2h1v1h-1zM64 2h1v1h-1zM60 3h1v1h-1zM64 3h1v1h-1zM60 4h1v1h-1zM64 4h1v1h-1zM60 5h1v1h-1zM64 5h1v1h-1zM60 6h1v1h-1zM61 6h1v1h-1zM62 6h1v1h-1zM63 6h1v1h-1zM66 0h1v1h-1zM67 0h1v1h-1zM68 0h1v1h-1zM69 0h1v1h-1zM70 0h1v1h-1zM66 1h1v1h-1zM66 2h1v1h-1zM66 3h1v1h-1zM67 3h1v1h-1zM68 3h1v1h-1zM69 3h1v1h-1zM66 4h1v1h-1zM66 5h1v1h-1zM66 6h1v1h-1zM67 6h1v1h-1zM68 6h1v1h-1zM69 6h1v1h-1zM70 6h1v1h-1zM73 0h1v1h-1zM74 0h1v1h-1zM75 0h1v1h-1zM72 1h1v1h-1zM76 1h1v1h-1zM72 2h1v1h-1zM76 2h1v1h-1zM72 3h1v1h-1zM76 3h1v1h-1zM72 4h1v1h-1zM76 4h1v1h-1zM72 5h1v1h-1zM76 5h1v1h-1zM73 6h1v1h-1zM74 6h1v1h-1zM75 6h1v1h-1zM84 0h1v1h-1zM85 0h1v1h-1zM86 0h1v1h-1zM87 0h1v1h-1zM84 1h1v1h-1zM88 1h1v1h-1zM84 2h1v1h-1zM88 2h1v1h-1zM84 3h1v1h-1zM85 3h1v1h-1zM86 3h1v1h-1zM87 3h1v1h-1zM84 4h1v1h-1zM88 4h1v1h-1zM84 5h1v1h-1zM88 5h1v1h-1zM84 6h1v1h-1zM85 6h1v1h-1zM86 6h1v1h-1zM87 6h1v1h-1zM90 0h1v1h-1zM91 0h1v1h-1zM92 0h1v1h-1zM93 0h1v1h-1zM90 1h1v1h-1zM94 1h1v1h-1zM90 2h1v1h-1zM94 2h1v1h-1zM90 3h1v1h-1zM91 3h1v1h-1zM92 3h1v1h-1zM93 3h1v1h-1zM90 4h1v1h-1zM92 4h1v1h-1zM90 5h1v1h-1zM93 5h1v1h-1zM90 6h1v1h-1zM94 6h1v1h-1zM96 0h1v1h-1zM97 0h1v1h-1zM98 0h1v1h-1zM99 0h1v1h-1zM100 0h1v1h-1zM96 1h1v1h-1zM96 2h1v1h-1zM96 3h1v1h-1zM97 3h1v1h-1zM98 3h1v1h-1zM99 3h1v1h-1zM96 4h1v1h-1zM96 5h1v1h-1zM96 6h1v1h-1zM97 6h1v1h-1zM98 6h1v1h-1zM99 6h1v1h-1zM100 6h1v1h-1zM103 0h1v1h-1zM104 0h1v1h-1zM105 0h1v1h-1zM102 1h1v1h-1zM106 1h1v1h-1zM102 2h1v1h-1zM106 2h1v1h-1zM102 3h1v1h-1zM103 3h1v1h-1zM104 3h1v1h-1zM105 3h1v1h-1zM106 3h1v1h-1zM102 4h1v1h-1zM106 4h1v1h-1zM102 5h1v1h-1zM106 5h1v1h-1zM102 6h1v1h-1zM106 6h1v1h-1zM108 0h1v1h-1zM112 0h1v1h-1zM108 1h1v1h-1zM111 1h1v1h-1zM108 2h1v1h-1zM110 2h1v1h-1zM108 3h1v1h-1zM109 3h1v1h-1zM108 4h1v1h-1zM110 4h1v1h-1zM108 5h1v1h-1zM111 5h1v1h-1zM108 6h1v1h-1zM112 6h1v1h-1zM115 0h1v1h-1zM116 0h1v1h-1zM117 0h1v1h-1zM114 1h1v1h-1zM118 1h1v1h-1zM118 2h1v1h-1zM117 3h1v1h-1zM116 4h1v1h-1zM116 6h1v1h-1z"/></svg></span><span class="narrow"><svg viewBox="0 0 41 7" aria-hidden="true"><path d="M0 0h1v1h-1zM1 0h1v1h-1zM2 0h1v1h-1zM3 0h1v1h-1zM0 1h1v1h-1zM4 1h1v1h-1zM0 2h1v1h-1zM4 2h1v1h-1zM0 3h1v1h-1zM4 3h1v1h-1zM0 4h1v1h-1zM4 4h1v1h-1zM0 5h1v1h-1zM4 5h1v1h-1zM0 6h1v1h-1zM1 6h1v1h-1zM2 6h1v1h-1zM3 6h1v1h-1zM7 0h1v1h-1zM8 0h1v1h-1zM9 0h1v1h-1zM8 1h1v1h-1zM8 2h1v1h-1zM8 3h1v1h-1zM8 4h1v1h-1zM8 5h1v1h-1zM7 6h1v1h-1zM8 6h1v1h-1zM9 6h1v1h-1zM12 0h1v1h-1zM13 0h1v1h-1zM14 0h1v1h-1zM15 0h1v1h-1zM12 1h1v1h-1zM16 1h1v1h-1zM12 2h1v1h-1zM16 2h1v1h-1zM12 3h1v1h-1zM16 3h1v1h-1zM12 4h1v1h-1zM16 4h1v1h-1zM12 5h1v1h-1zM16 5h1v1h-1zM12 6h1v1h-1zM13 6h1v1h-1zM14 6h1v1h-1zM15 6h1v1h-1zM24 0h1v1h-1zM25 0h1v1h-1zM26 0h1v1h-1zM27 0h1v1h-1zM28 0h1v1h-1zM26 1h1v1h-1zM26 2h1v1h-1zM26 3h1v1h-1zM26 4h1v1h-1zM26 5h1v1h-1zM26 6h1v1h-1zM30 0h1v1h-1zM34 0h1v1h-1zM30 1h1v1h-1zM34 1h1v1h-1zM30 2h1v1h-1zM34 2h1v1h-1zM30 3h1v1h-1zM31 3h1v1h-1zM32 3h1v1h-1zM33 3h1v1h-1zM34 3h1v1h-1zM30 4h1v1h-1zM34 4h1v1h-1zM30 5h1v1h-1zM34 5h1v1h-1zM30 6h1v1h-1zM34 6h1v1h-1zM36 0h1v1h-1zM37 0h1v1h-1zM38 0h1v1h-1zM39 0h1v1h-1zM40 0h1v1h-1zM36 1h1v1h-1zM36 2h1v1h-1zM36 3h1v1h-1zM37 3h1v1h-1zM38 3h1v1h-1zM39 3h1v1h-1zM36 4h1v1h-1zM36 5h1v1h-1zM36 6h1v1h-1zM37 6h1v1h-1zM38 6h1v1h-1zM39 6h1v1h-1zM40 6h1v1h-1z"/></svg><svg viewBox="0 0 41 7" aria-hidden="true"><path d="M0 0h1v1h-1zM4 0h1v1h-1zM0 1h1v1h-1zM4 1h1v1h-1zM0 2h1v1h-1zM4 2h1v1h-1zM0 3h1v1h-1zM4 3h1v1h-1zM0 4h1v1h-1zM4 4h1v1h-1zM1 5h1v1h-1zM3 5h1v1h-1zM2 6h1v1h-1zM7 0h1v1h-1zM8 0h1v1h-1zM9 0h1v1h-1zM8 1h1v1h-1zM8 2h1v1h-1zM8 3h1v1h-1zM8 4h1v1h-1zM8 5h1v1h-1zM7 6h1v1h-1zM8 6h1v1h-1zM9 6h1v1h-1zM12 0h1v1h-1zM13 0h1v1h-1zM14 0h1v1h-1zM15 0h1v1h-1zM12 1h1v1h-1zM16 1h1v1h-1zM12 2h1v1h-1zM16 2h1v1h-1zM12 3h1v1h-1zM16 3h1v1h-1zM12 4h1v1h-1zM16 4h1v1h-1zM12 5h1v1h-1zM16 5h1v1h-1zM12 6h1v1h-1zM13 6h1v1h-1zM14 6h1v1h-1zM15 6h1v1h-1zM18 0h1v1h-1zM19 0h1v1h-1zM20 0h1v1h-1zM21 0h1v1h-1zM22 0h1v1h-1zM18 1h1v1h-1zM18 2h1v1h-1zM18 3h1v1h-1zM19 3h1v1h-1zM20 3h1v1h-1zM21 3h1v1h-1zM18 4h1v1h-1zM18 5h1v1h-1zM18 6h1v1h-1zM19 6h1v1h-1zM20 6h1v1h-1zM21 6h1v1h-1zM22 6h1v1h-1zM25 0h1v1h-1zM26 0h1v1h-1zM27 0h1v1h-1zM24 1h1v1h-1zM28 1h1v1h-1zM24 2h1v1h-1zM28 2h1v1h-1zM24 3h1v1h-1zM28 3h1v1h-1zM24 4h1v1h-1zM28 4h1v1h-1zM24 5h1v1h-1zM28 5h1v1h-1zM25 6h1v1h-1zM26 6h1v1h-1zM27 6h1v1h-1z"/></svg><svg viewBox="0 0 41 7" aria-hidden="true"><path d="M0 0h1v1h-1zM1 0h1v1h-1zM2 0h1v1h-1zM3 0h1v1h-1zM0 1h1v1h-1zM4 1h1v1h-1zM0 2h1v1h-1zM4 2h1v1h-1zM0 3h1v1h-1zM1 3h1v1h-1zM2 3h1v1h-1zM3 3h1v1h-1zM0 4h1v1h-1zM4 4h1v1h-1zM0 5h1v1h-1zM4 5h1v1h-1zM0 6h1v1h-1zM1 6h1v1h-1zM2 6h1v1h-1zM3 6h1v1h-1zM6 0h1v1h-1zM7 0h1v1h-1zM8 0h1v1h-1zM9 0h1v1h-1zM6 1h1v1h-1zM10 1h1v1h-1zM6 2h1v1h-1zM10 2h1v1h-1zM6 3h1v1h-1zM7 3h1v1h-1zM8 3h1v1h-1zM9 3h1v1h-1zM6 4h1v1h-1zM8 4h1v1h-1zM6 5h1v1h-1zM9 5h1v1h-1zM6 6h1v1h-1zM10 6h1v1h-1zM12 0h1v1h-1zM13 0h1v1h-1zM14 0h1v1h-1zM15 0h1v1h-1zM16 0h1v1h-1zM12 1h1v1h-1zM12 2h1v1h-1zM12 3h1v1h-1zM13 3h1v1h-1zM14 3h1v1h-1zM15 3h1v1h-1zM12 4h1v1h-1zM12 5h1v1h-1zM12 6h1v1h-1zM13 6h1v1h-1zM14 6h1v1h-1zM15 6h1v1h-1zM16 6h1v1h-1zM19 0h1v1h-1zM20 0h1v1h-1zM21 0h1v1h-1zM18 1h1v1h-1zM22 1h1v1h-1zM18 2h1v1h-1zM22 2h1v1h-1zM18 3h1v1h-1zM19 3h1v1h-1zM20 3h1v1h-1zM21 3h1v1h-1zM22 3h1v1h-1zM18 4h1v1h-1zM22 4h1v1h-1zM18 5h1v1h-1zM22 5h1v1h-1zM18 6h1v1h-1zM22 6h1v1h-1zM24 0h1v1h-1zM28 0h1v1h-1zM24 1h1v1h-1zM27 1h1v1h-1zM24 2h1v1h-1zM26 2h1v1h-1zM24 3h1v1h-1zM25 3h1v1h-1zM24 4h1v1h-1zM26 4h1v1h-1zM24 5h1v1h-1zM27 5h1v1h-1zM24 6h1v1h-1zM28 6h1v1h-1zM31 0h1v1h-1zM32 0h1v1h-1zM33 0h1v1h-1zM30 1h1v1h-1zM34 1h1v1h-1zM34 2h1v1h-1zM33 3h1v1h-1zM32 4h1v1h-1zM32 6h1v1h-1z"/></svg></span></h1>
+<p>You changed the code that makes a video. video-diff compares the render from before with the one from after, and tells you what got worse. Pick a change to see what it said.</p></div>
+<div class="picker" role="tablist" aria-label="Examples" hidden>
+<button role="tab" id="tab-black" aria-controls="example-black" data-name="black"><b>A scene went black</b><span class="fails">Fails the check</span></button>
+<button role="tab" id="tab-edit" aria-controls="example-edit" data-name="edit"><b>A small part changed</b><span class="looks">Asks you to look</span></button>
+<button role="tab" id="tab-length" aria-controls="example-length" data-name="length"><b>An intro moved everything</b><span class="looks">Asks you to look</span></button>
+<button role="tab" id="tab-sound" aria-controls="example-sound" data-name="sound"><b>The sound is gone</b><span class="fails">Fails the check</span></button>
+</div>
+<main>
+<section class="example" id="example-black" role="tabpanel" aria-labelledby="tab-black">
+<h2>This change broke the video: the picture is black from 0:05.0 to 0:07.5.</h2>
+<p>Someone renamed <code>heart.txt</code>, and the scene that uses it kept the old name. The render still finished without an error.</p>
+<div class="sides">
+<figure class="shown"><img src="example-black.jpg" width="768" height="768" alt="Before and after at 0:06.2: black 0:05.0 - 0:07.5"><figcaption>The picture that video-diff made, with the time in each video.</figcaption></figure>
+<div class="answer">
+<div class="kinds" role="tablist" aria-label="What video-diff saved"><button role="tab" id="black-t1" aria-controls="black-comment" data-kind="comment">On the pull request</button><button role="tab" id="black-t2" aria-controls="black-json" data-kind="json">For coding agents</button></div>
+<div id="black-comment" role="tabpanel" aria-labelledby="black-t1"><h3>On the pull request</h3>
+<div class="comment"><p>comment.md, about the way GitHub shows it</p><div class="body">
+<h4>❌ This change broke the video: the picture is black from 0:05.0 to 0:07.5.</h4>
+<p>Check that the scene's images and clips exist and load before rendering.</p>
+<img src="example-black.jpg" alt="Before and after at 0:06.2: black 0:05.0 - 0:07.5">
+<details><summary>Everything else</summary>
+<p>Length: 0:15.0 before, 0:15.0 after. Files: old.mp4, new.mp4</p>
+<p><b>All checks</b></p>
+<div class="table"><table><tr><th>Check</th><th>Before</th><th>After</th><th>What was measured (after)</th></tr><tr><td>Size</td><td>1080x1920</td><td>1080x1920</td><td></td></tr><tr><td>Duration</td><td>PASS</td><td>PASS</td><td>15.00s</td></tr><tr><td>Black bars</td><td>PASS</td><td>PASS</td><td>no steady black bars found</td></tr><tr><td>Audio track</td><td>PASS</td><td>PASS</td><td>found</td></tr><tr><td>Loudness</td><td>PASS</td><td>PASS</td><td>-16.7 LUFS, peak -9.9 dB</td></tr><tr><td>Dead air</td><td>PASS</td><td>PASS</td><td>no silent gap of 0.8s or more</td></tr><tr><td>Frozen picture</td><td>PASS</td><td>PASS</td><td>no still stretch of 4s or more</td></tr><tr><td>Glitches</td><td>PASS</td><td>PASS</td><td>no one-sided strip or flickering black block found</td></tr><tr><td>Whole file</td><td>PASS</td><td>PASS</td><td>pictures from start to end</td></tr><tr><td>Black scenes</td><td>PASS</td><td>FAIL</td><td>5.00s to 7.50s</td></tr></table></div>
+</details>
+</div></div></div>
+<div id="black-json" role="tabpanel" aria-labelledby="black-t2"><h3>For coding agents</h3>
+<pre class="data" tabindex="0" aria-label="video-diff.json"><code>{
+  <span class="name">"video_diff"</span>: <span class="words">"0.1.0"</span>,
+  <span class="name">"status"</span>: <span class="words">"fail"</span>,
+  <span class="name">"exit_code"</span>: <span class="other">1</span>,
+  <span class="name">"verdict"</span>: <span class="words">"This change broke the video: the picture is black from 0:05.0 to 0:07.5."</span>,
+  <span class="name">"note"</span>: <span class="words">""</span>,
+  <span class="name">"error"</span>: <span class="other">null</span>,
+  <span class="name">"old"</span>: {
+    <span class="name">"file"</span>: <span class="words">"old.mp4"</span>,
+    <span class="name">"seconds"</span>: <span class="other">15.0</span>,
+    <span class="name">"width"</span>: <span class="other">1080</span>,
+    <span class="name">"height"</span>: <span class="other">1920</span>,
+    <span class="name">"fps"</span>: <span class="other">30.0</span>
+  },
+  <span class="name">"new"</span>: {
+    <span class="name">"file"</span>: <span class="words">"new.mp4"</span>,
+    <span class="name">"seconds"</span>: <span class="other">15.0</span>,
+    <span class="name">"width"</span>: <span class="other">1080</span>,
+    <span class="name">"height"</span>: <span class="other">1920</span>,
+    <span class="name">"fps"</span>: <span class="other">30.0</span>
+  },
+  <span class="name">"new_problems"</span>: [
+    {
+      <span class="name">"id"</span>: <span class="words">"black"</span>,
+      <span class="name">"level"</span>: <span class="words">"FAIL"</span>,
+      <span class="name">"text"</span>: <span class="words">"the picture is black from 0:05.0 to 0:07.5"</span>,
+      <span class="name">"fix"</span>: <span class="words">"Check that the scene's images and clips exist and load before rendering."</span>,
+      <span class="name">"times"</span>: [
+        [
+          <span class="other">5.0</span>,
+          <span class="other">7.5</span>
+        ]
+      ]
+    }
+  ],
+  <span class="name">"fixed_problems"</span>: [],
+  <span class="name">"older_problems"</span>: [],
+  <span class="name">"moments"</span>: [
+    {
+      <span class="name">"at"</span>: <span class="other">6.25</span>,
+      <span class="name">"title"</span>: <span class="words">"Black 0:05.0 - 0:07.5"</span>,
+      <span class="name">"kind"</span>: <span class="words">"problem"</span>,
+      <span class="name">"old_at"</span>: <span class="other">6.25</span>,
+      <span class="name">"new_at"</span>: <span class="other">6.25</span>
+    }
+  ],
+  <span class="name">"scene_alignment"</span>: <span class="other">null</span>,
+  <span class="name">"pictures"</span>: [
+    <span class="words">"before-after-1.jpg"</span>
+  ],
+  <span class="name">"page"</span>: <span class="other">null</span>,
+  <span class="name">"comment"</span>: <span class="words">"comment.md"</span>
+}</code></pre></div>
+</div></div></section>
+<section class="example" id="example-edit" role="tabpanel" aria-labelledby="tab-edit">
+<h2>The video looks different. No problem was found automatically, so check the picture.</h2>
+<p>The rocket lost its flames. That may be on purpose, so nothing fails. A yellow box shows where to look.</p>
+<div class="sides">
+<figure class="shown"><img src="example-edit.jpg" width="768" height="768" alt="Before and after at 0:02.0: biggest change"><figcaption>The picture that video-diff made, with the time in each video.</figcaption></figure>
+<div class="answer">
+<div class="kinds" role="tablist" aria-label="What video-diff saved"><button role="tab" id="edit-t1" aria-controls="edit-comment" data-kind="comment">On the pull request</button><button role="tab" id="edit-t2" aria-controls="edit-json" data-kind="json">For coding agents</button></div>
+<div id="edit-comment" role="tabpanel" aria-labelledby="edit-t1"><h3>On the pull request</h3>
+<div class="comment"><p>comment.md, about the way GitHub shows it</p><div class="body">
+<p>👀 The video looks different. No problem was found automatically, so check the picture.</p>
+<p>If only a small part changed, a yellow box marks it.</p>
+<img src="example-edit.jpg" alt="Before and after at 0:02.0: biggest change">
+</div></div></div>
+<div id="edit-json" role="tabpanel" aria-labelledby="edit-t2"><h3>For coding agents</h3>
+<pre class="data" tabindex="0" aria-label="video-diff.json"><code>{
+  <span class="name">"video_diff"</span>: <span class="words">"0.1.0"</span>,
+  <span class="name">"status"</span>: <span class="words">"changed"</span>,
+  <span class="name">"exit_code"</span>: <span class="other">0</span>,
+  <span class="name">"verdict"</span>: <span class="words">"The video looks different. No problem was found automatically, so check the picture."</span>,
+  <span class="name">"note"</span>: <span class="words">""</span>,
+  <span class="name">"error"</span>: <span class="other">null</span>,
+  <span class="name">"old"</span>: {
+    <span class="name">"file"</span>: <span class="words">"old.mp4"</span>,
+    <span class="name">"seconds"</span>: <span class="other">15.0</span>,
+    <span class="name">"width"</span>: <span class="other">1080</span>,
+    <span class="name">"height"</span>: <span class="other">1920</span>,
+    <span class="name">"fps"</span>: <span class="other">30.0</span>
+  },
+  <span class="name">"new"</span>: {
+    <span class="name">"file"</span>: <span class="words">"new.mp4"</span>,
+    <span class="name">"seconds"</span>: <span class="other">15.0</span>,
+    <span class="name">"width"</span>: <span class="other">1080</span>,
+    <span class="name">"height"</span>: <span class="other">1920</span>,
+    <span class="name">"fps"</span>: <span class="other">30.0</span>
+  },
+  <span class="name">"new_problems"</span>: [],
+  <span class="name">"fixed_problems"</span>: [],
+  <span class="name">"older_problems"</span>: [],
+  <span class="name">"moments"</span>: [
+    {
+      <span class="name">"at"</span>: <span class="other">2.0</span>,
+      <span class="name">"title"</span>: <span class="words">"Biggest change"</span>,
+      <span class="name">"kind"</span>: <span class="words">"changed"</span>,
+      <span class="name">"old_at"</span>: <span class="other">2.0</span>,
+      <span class="name">"new_at"</span>: <span class="other">2.0</span>
+    }
+  ],
+  <span class="name">"scene_alignment"</span>: <span class="other">null</span>,
+  <span class="name">"pictures"</span>: [
+    <span class="words">"before-after-1.jpg"</span>
+  ],
+  <span class="name">"page"</span>: <span class="other">null</span>,
+  <span class="name">"comment"</span>: <span class="words">"comment.md"</span>
+}</code></pre></div>
+</div></div></section>
+<section class="example wide" id="example-length" role="tabpanel" aria-labelledby="tab-length">
+<h2>The video looks different: 1 added scene, 1 changed scene. No problem was found automatically, so check the pictures and watch it once. Length changed from 0:15.0 to 0:17.0.</h2>
+<p>A new intro of 2 seconds moved every scene after it, and the heart lost its shine. The scenes are lined up first, so the other five are not reported.</p>
+<div class="sides">
+<figure class="shown"><img src="example-length.jpg" width="1536" height="768" alt="After at 0:01.3: added scene - 1 of 2. Before at 0:06.3, after at 0:08.3: changed scene - 2 of 2"><figcaption>The 2 pictures that video-diff made, with the time in each video.</figcaption></figure>
+<div class="answer">
+<div class="kinds" role="tablist" aria-label="What video-diff saved"><button role="tab" id="length-t1" aria-controls="length-comment" data-kind="comment">On the pull request</button><button role="tab" id="length-t2" aria-controls="length-json" data-kind="json">For coding agents</button></div>
+<div id="length-comment" role="tabpanel" aria-labelledby="length-t1"><h3>On the pull request</h3>
+<div class="comment"><p>comment.md, about the way GitHub shows it</p><div class="body">
+<p>👀 The video looks different: 1 added scene, 1 changed scene. No problem was found automatically, so check the pictures and watch it once. Length changed from 0:15.0 to 0:17.0.</p>
+<ul><li>Added: a scene of 2.0s at 0:00.0 in the new video</li><li>Changed: 0:06.3 before, 0:08.3 after (0.6% of the picture)</li></ul>
+<p>If only a small part changed, a yellow box marks it.</p>
+<img class="half" src="example-length.jpg" alt="After at 0:01.3: added scene - 1 of 2">
+<img class="half second" src="example-length.jpg" alt="Before at 0:06.3, after at 0:08.3: changed scene - 2 of 2">
+</div></div></div>
+<div id="length-json" role="tabpanel" aria-labelledby="length-t2"><h3>For coding agents</h3>
+<pre class="data" tabindex="0" aria-label="video-diff.json"><code>{
+  <span class="name">"video_diff"</span>: <span class="words">"0.1.0"</span>,
+  <span class="name">"status"</span>: <span class="words">"changed"</span>,
+  <span class="name">"exit_code"</span>: <span class="other">0</span>,
+  <span class="name">"verdict"</span>: <span class="words">"The video looks different: 1 added scene, 1 changed scene. No problem was found automatically, so check the pictures and watch it once. Length changed from 0:15.0 to 0:17.0."</span>,
+  <span class="name">"note"</span>: <span class="words">""</span>,
+  <span class="name">"error"</span>: <span class="other">null</span>,
+  <span class="name">"old"</span>: {
+    <span class="name">"file"</span>: <span class="words">"old.mp4"</span>,
+    <span class="name">"seconds"</span>: <span class="other">15.0</span>,
+    <span class="name">"width"</span>: <span class="other">1080</span>,
+    <span class="name">"height"</span>: <span class="other">1920</span>,
+    <span class="name">"fps"</span>: <span class="other">30.0</span>
+  },
+  <span class="name">"new"</span>: {
+    <span class="name">"file"</span>: <span class="words">"new.mp4"</span>,
+    <span class="name">"seconds"</span>: <span class="other">17.0</span>,
+    <span class="name">"width"</span>: <span class="other">1080</span>,
+    <span class="name">"height"</span>: <span class="other">1920</span>,
+    <span class="name">"fps"</span>: <span class="other">30.0</span>
+  },
+  <span class="name">"new_problems"</span>: [],
+  <span class="name">"fixed_problems"</span>: [],
+  <span class="name">"older_problems"</span>: [],
+  <span class="name">"moments"</span>: [
+    {
+      <span class="name">"at"</span>: <span class="other">1.3</span>,
+      <span class="name">"title"</span>: <span class="words">"Added scene - 1 of 2"</span>,
+      <span class="name">"kind"</span>: <span class="words">"added"</span>,
+      <span class="name">"old_at"</span>: <span class="other">null</span>,
+      <span class="name">"new_at"</span>: <span class="other">1.298</span>
+    },
+    {
+      <span class="name">"at"</span>: <span class="other">8.3</span>,
+      <span class="name">"title"</span>: <span class="words">"Changed scene - 2 of 2"</span>,
+      <span class="name">"kind"</span>: <span class="words">"changed"</span>,
+      <span class="name">"old_at"</span>: <span class="other">6.298</span>,
+      <span class="name">"new_at"</span>: <span class="other">8.298</span>
+    }
+  ],
+  <span class="name">"scene_alignment"</span>: {
+    <span class="name">"compared"</span>: <span class="other">true</span>,
+    <span class="name">"compared_seconds"</span>: <span class="other">17.0</span>,
+    <span class="name">"summary"</span>: [
+      <span class="words">"Added: a scene of 2.0s at 0:00.0 in the new video"</span>,
+      <span class="words">"Changed: 0:06.3 before, 0:08.3 after (0.6% of the picture)"</span>
+    ],
+    <span class="name">"changes"</span>: [
+      {
+        <span class="name">"kind"</span>: <span class="words">"added"</span>,
+        <span class="name">"old_at"</span>: <span class="other">null</span>,
+        <span class="name">"new_at"</span>: <span class="other">1.298</span>,
+        <span class="name">"share"</span>: <span class="other">1.0</span>,
+        <span class="name">"box"</span>: <span class="other">null</span>,
+        <span class="name">"old_times"</span>: <span class="other">null</span>,
+        <span class="name">"new_times"</span>: [
+          <span class="other">0.0</span>,
+          <span class="other">2.0</span>
+        ]
+      },
+      {
+        <span class="name">"kind"</span>: <span class="words">"changed"</span>,
+        <span class="name">"old_at"</span>: <span class="other">6.298</span>,
+        <span class="name">"new_at"</span>: <span class="other">8.298</span>,
+        <span class="name">"share"</span>: <span class="other">0.0062</span>,
+        <span class="name">"box"</span>: [
+          <span class="other">0.2406</span>,
+          <span class="other">0.368</span>,
+          <span class="other">0.3812</span>,
+          <span class="other">0.4472</span>
+        ],
+        <span class="name">"old_times"</span>: [
+          <span class="other">5.0</span>,
+          <span class="other">7.5</span>
+        ],
+        <span class="name">"new_times"</span>: [
+          <span class="other">7.0</span>,
+          <span class="other">9.5</span>
+        ]
+      }
+    ],
+    <span class="name">"scenes"</span>: [
+      {
+        <span class="name">"kind"</span>: <span class="words">"added"</span>,
+        <span class="name">"old_times"</span>: <span class="other">null</span>,
+        <span class="name">"new_times"</span>: [
+          <span class="other">0.0</span>,
+          <span class="other">2.0</span>
+        ],
+        <span class="name">"starts_later"</span>: <span class="other">0.0</span>,
+        <span class="name">"lasts_longer"</span>: <span class="other">0.0</span>
+      },
+      {
+        <span class="name">"kind"</span>: <span class="words">"same"</span>,
+        <span class="name">"old_times"</span>: [
+          <span class="other">0.0</span>,
+          <span class="other">2.5</span>
+        ],
+        <span class="name">"new_times"</span>: [
+          <span class="other">2.0</span>,
+          <span class="other">4.5</span>
+        ],
+        <span class="name">"starts_later"</span>: <span class="other">2.0</span>,
+        <span class="name">"lasts_longer"</span>: <span class="other">0.0</span>
+      },
+      {
+        <span class="name">"kind"</span>: <span class="words">"same"</span>,
+        <span class="name">"old_times"</span>: [
+          <span class="other">2.5</span>,
+          <span class="other">5.0</span>
+        ],
+        <span class="name">"new_times"</span>: [
+          <span class="other">4.5</span>,
+          <span class="other">7.0</span>
+        ],
+        <span class="name">"starts_later"</span>: <span class="other">2.0</span>,
+        <span class="name">"lasts_longer"</span>: <span class="other">0.0</span>
+      },
+      {
+        <span class="name">"kind"</span>: <span class="words">"changed"</span>,
+        <span class="name">"old_times"</span>: [
+          <span class="other">5.0</span>,
+          <span class="other">7.5</span>
+        ],
+        <span class="name">"new_times"</span>: [
+          <span class="other">7.0</span>,
+          <span class="other">9.5</span>
+        ],
+        <span class="name">"starts_later"</span>: <span class="other">2.0</span>,
+        <span class="name">"lasts_longer"</span>: <span class="other">0.0</span>
+      },
+      {
+        <span class="name">"kind"</span>: <span class="words">"same"</span>,
+        <span class="name">"old_times"</span>: [
+          <span class="other">7.5</span>,
+          <span class="other">10.0</span>
+        ],
+        <span class="name">"new_times"</span>: [
+          <span class="other">9.5</span>,
+          <span class="other">12.0</span>
+        ],
+        <span class="name">"starts_later"</span>: <span class="other">2.0</span>,
+        <span class="name">"lasts_longer"</span>: <span class="other">0.0</span>
+      },
+      {
+        <span class="name">"kind"</span>: <span class="words">"same"</span>,
+        <span class="name">"old_times"</span>: [
+          <span class="other">10.0</span>,
+          <span class="other">12.5</span>
+        ],
+        <span class="name">"new_times"</span>: [
+          <span class="other">12.0</span>,
+          <span class="other">14.5</span>
+        ],
+        <span class="name">"starts_later"</span>: <span class="other">2.0</span>,
+        <span class="name">"lasts_longer"</span>: <span class="other">0.0</span>
+      },
+      {
+        <span class="name">"kind"</span>: <span class="words">"same"</span>,
+        <span class="name">"old_times"</span>: [
+          <span class="other">12.5</span>,
+          <span class="other">15.0</span>
+        ],
+        <span class="name">"new_times"</span>: [
+          <span class="other">14.5</span>,
+          <span class="other">17.0</span>
+        ],
+        <span class="name">"starts_later"</span>: <span class="other">2.0</span>,
+        <span class="name">"lasts_longer"</span>: <span class="other">0.0</span>
+      }
+    ]
+  },
+  <span class="name">"pictures"</span>: [
+    <span class="words">"before-after-1.jpg"</span>,
+    <span class="words">"before-after-2.jpg"</span>
+  ],
+  <span class="name">"page"</span>: <span class="other">null</span>,
+  <span class="name">"comment"</span>: <span class="words">"comment.md"</span>
+}</code></pre></div>
+</div></div></section>
+<section class="example" id="example-sound" role="tabpanel" aria-labelledby="tab-sound">
+<h2>This change broke the video: there is no sound (no audio track).</h2>
+<p>The music file is missing. Every frame is still the same, so watching it on mute would not tell you.</p>
+<div class="sides">
+<figure class="shown"><div class="sound" role="img" aria-label="Sound of both videos. The old one plays a tune from start to end. The new one has none."><p>Before</p><svg viewBox="0 0 768 90"><path d="M1 7h5v76h-5zM9 23.5h5v43h-5zM17 11h5v68h-5zM25 21.5h5v47h-5zM33 10h5v70h-5zM41 22.5h5v45h-5zM49 11h5v68h-5zM57 21.5h5v47h-5zM65 11h5v68h-5zM73 21h5v48h-5zM81 9h5v72h-5zM89 21h5v48h-5zM97 10.5h5v69h-5zM105 21.5h5v47h-5zM113 10h5v70h-5zM121 21.5h5v47h-5zM129 10h5v70h-5zM137 21h5v48h-5zM145 10.5h5v69h-5zM153 21h5v48h-5zM161 11h5v68h-5zM169 21h5v48h-5zM177 11.5h5v67h-5zM185 21h5v48h-5zM193 12.5h5v65h-5zM201 23.5h5v43h-5zM209 10.5h5v69h-5zM217 21.5h5v47h-5zM225 10h5v70h-5zM233 21h5v48h-5zM241 10h5v70h-5zM249 21h5v48h-5zM257 14.5h5v61h-5zM265 23h5v44h-5zM273 11.5h5v67h-5zM281 21.5h5v47h-5zM289 10h5v70h-5zM297 21.5h5v47h-5zM305 10.5h5v69h-5zM313 21.5h5v47h-5zM321 11.5h5v67h-5zM329 21h5v48h-5zM337 11h5v68h-5zM345 21h5v48h-5zM353 10.5h5v69h-5zM361 21h5v48h-5zM369 10h5v70h-5zM377 21.5h5v47h-5zM385 12.5h5v65h-5zM393 23.5h5v43h-5zM401 10.5h5v69h-5zM409 21h5v48h-5zM417 12h5v66h-5zM425 21.5h5v47h-5zM433 10.5h5v69h-5zM441 21.5h5v47h-5zM449 11h5v68h-5zM457 24h5v42h-5zM465 10.5h5v69h-5zM473 21.5h5v47h-5zM481 9h5v72h-5zM489 21h5v48h-5zM497 12.5h5v65h-5zM505 21h5v48h-5zM513 11h5v68h-5zM521 21h5v48h-5zM529 11h5v68h-5zM537 21h5v48h-5zM545 10.5h5v69h-5zM553 21.5h5v47h-5zM561 10.5h5v69h-5zM569 21.5h5v47h-5zM577 12h5v66h-5zM585 23.5h5v43h-5zM593 9h5v72h-5zM601 21h5v48h-5zM609 12.5h5v65h-5zM617 25h5v40h-5zM625 10h5v70h-5zM633 21h5v48h-5zM641 10h5v70h-5zM649 21.5h5v47h-5zM657 10.5h5v69h-5zM665 21h5v48h-5zM673 10.5h5v69h-5zM681 21h5v48h-5zM689 11h5v68h-5zM697 21h5v48h-5zM705 10.5h5v69h-5zM713 21h5v48h-5zM721 10.5h5v69h-5zM729 21h5v48h-5zM737 10.5h5v69h-5zM745 21.5h5v47h-5zM753 12.5h5v65h-5zM761 21h5v48h-5z"/></svg><p>After</p><svg viewBox="0 0 768 90" class="none"><path d="M0 44h768v2h-768z"/></svg></div><figcaption>There is no picture to compare, because every frame is the same. This drawing shows how loud each video is, and was made for this page.</figcaption></figure>
+<div class="answer">
+<div class="kinds" role="tablist" aria-label="What video-diff saved"><button role="tab" id="sound-t1" aria-controls="sound-comment" data-kind="comment">On the pull request</button><button role="tab" id="sound-t2" aria-controls="sound-json" data-kind="json">For coding agents</button></div>
+<div id="sound-comment" role="tabpanel" aria-labelledby="sound-t1"><h3>On the pull request</h3>
+<div class="comment"><p>comment.md, about the way GitHub shows it</p><div class="body">
+<h4>❌ This change broke the video: there is no sound (no audio track).</h4>
+<p>Check that the music or voice file exists and is added to the export.</p>
+<details><summary>Everything else</summary>
+<p>Length: 0:15.0 before, 0:15.0 after. Files: old.mp4, new.mp4</p>
+<p><b>All checks</b></p>
+<div class="table"><table><tr><th>Check</th><th>Before</th><th>After</th><th>What was measured (after)</th></tr><tr><td>Size</td><td>1080x1920</td><td>1080x1920</td><td></td></tr><tr><td>Duration</td><td>PASS</td><td>PASS</td><td>15.00s</td></tr><tr><td>Black bars</td><td>PASS</td><td>PASS</td><td>no steady black bars found</td></tr><tr><td>Audio track</td><td>PASS</td><td>FAIL</td><td>no audio track</td></tr><tr><td>Loudness</td><td>PASS</td><td>SKIP</td><td>no audio to measure</td></tr><tr><td>Dead air</td><td>PASS</td><td>SKIP</td><td>no audio to measure</td></tr><tr><td>Frozen picture</td><td>PASS</td><td>PASS</td><td>no still stretch of 4s or more</td></tr><tr><td>Glitches</td><td>PASS</td><td>PASS</td><td>no one-sided strip or flickering black block found</td></tr><tr><td>Whole file</td><td>PASS</td><td>PASS</td><td>pictures from start to end</td></tr><tr><td>Black scenes</td><td>PASS</td><td>PASS</td><td>none</td></tr></table></div>
+</details>
+</div></div></div>
+<div id="sound-json" role="tabpanel" aria-labelledby="sound-t2"><h3>For coding agents</h3>
+<pre class="data" tabindex="0" aria-label="video-diff.json"><code>{
+  <span class="name">"video_diff"</span>: <span class="words">"0.1.0"</span>,
+  <span class="name">"status"</span>: <span class="words">"fail"</span>,
+  <span class="name">"exit_code"</span>: <span class="other">1</span>,
+  <span class="name">"verdict"</span>: <span class="words">"This change broke the video: there is no sound (no audio track)."</span>,
+  <span class="name">"note"</span>: <span class="words">""</span>,
+  <span class="name">"error"</span>: <span class="other">null</span>,
+  <span class="name">"old"</span>: {
+    <span class="name">"file"</span>: <span class="words">"old.mp4"</span>,
+    <span class="name">"seconds"</span>: <span class="other">15.0</span>,
+    <span class="name">"width"</span>: <span class="other">1080</span>,
+    <span class="name">"height"</span>: <span class="other">1920</span>,
+    <span class="name">"fps"</span>: <span class="other">30.0</span>
+  },
+  <span class="name">"new"</span>: {
+    <span class="name">"file"</span>: <span class="words">"new.mp4"</span>,
+    <span class="name">"seconds"</span>: <span class="other">15.0</span>,
+    <span class="name">"width"</span>: <span class="other">1080</span>,
+    <span class="name">"height"</span>: <span class="other">1920</span>,
+    <span class="name">"fps"</span>: <span class="other">30.0</span>
+  },
+  <span class="name">"new_problems"</span>: [
+    {
+      <span class="name">"id"</span>: <span class="words">"no_audio"</span>,
+      <span class="name">"level"</span>: <span class="words">"FAIL"</span>,
+      <span class="name">"text"</span>: <span class="words">"there is no sound (no audio track)"</span>,
+      <span class="name">"fix"</span>: <span class="words">"Check that the music or voice file exists and is added to the export."</span>,
+      <span class="name">"times"</span>: []
+    }
+  ],
+  <span class="name">"fixed_problems"</span>: [],
+  <span class="name">"older_problems"</span>: [],
+  <span class="name">"moments"</span>: [],
+  <span class="name">"scene_alignment"</span>: <span class="other">null</span>,
+  <span class="name">"pictures"</span>: [],
+  <span class="name">"page"</span>: <span class="other">null</span>,
+  <span class="name">"comment"</span>: <span class="words">"comment.md"</span>
+}</code></pre></div>
+</div></div></section>
+</main>
+<section class="run"><h2>Run it on your own video</h2>
+<div class="ways"><div><h3>On your computer</h3><p>It needs Python 3.9 or newer and ffmpeg. Nothing is uploaded.</p>
+<div class="copy"><pre tabindex="0" aria-label="Command"><code>uvx --from git+https://github.com/kc975/video-diff video-diff old.mp4 new.mp4 --page</code></pre><button>Copy</button></div>
+<p>This uses <a href="https://docs.astral.sh/uv/">uv</a>. The <a href="https://github.com/kc975/video-diff#install">install guide</a> has pipx and pip too. <code>--page</code> also saves a page that plays both videos in step.</p></div>
+<div><h3>On every pull request</h3><p>Save this as <code>.github/workflows/video-diff.yml</code>, and put your own render command and video in the last two lines.</p>
+<div class="copy"><pre tabindex="0" aria-label="Workflow"><code>name: Video diff
+on: pull_request
+permissions: {}
+jobs:
+  video:
+    permissions: { contents: write, pull-requests: write }
+    uses: kc975/video-diff/.github/workflows/check.yml@2d3e44336e438d9f33b5faff911eb720aa95d245
+    with:
+      render: npm ci &amp;&amp; npx remotion render MyComp out/video.mp4
+      video: out/video.mp4</code></pre><button>Copy</button></div>
+<p>There are <a href="https://github.com/kc975/video-diff#check-every-pull-request">recipes for HyperFrames, Remotion, OpenMontage and Manim</a>. They have not run on GitHub's own machines yet, so try yours on one pull request first.</p></div></div></section>
+<footer><p>The videos come from the small demo in the project. The pictures, comments and JSON are exactly what video-diff made of them, except for the drawing of the sound. It finds technical breakage. It can't tell that a caption is wrong, so <a href="https://github.com/kc975/video-diff#honest-limits">read what it misses</a>.</p></footer>
+<script>
+"use strict"
+const all = (query, inside = document) => [...inside.querySelectorAll(query)]
+document.documentElement.classList.add("js")
+
+// One row of tabs. The arrow keys go to the next one, as in any other row of tabs.
+function choose(tabs, wanted) {
+  for (const tab of tabs) {
+    const on = tab === wanted
+    tab.setAttribute("aria-selected", on)
+    tab.tabIndex = on ? 0 : -1
+    document.getElementById(tab.getAttribute("aria-controls")).hidden = !on
+  }
+}
+function tabs(list, picked) {
+  const each = all("[role=tab]", list)
+  each.forEach((tab, number) => {
+    tab.addEventListener("click", () => picked(tab))
+    tab.addEventListener("keydown", event => {
+      const next = { ArrowRight: number + 1, ArrowLeft: number - 1, Home: 0, End: each.length - 1 }[event.key]
+      if (next === undefined) return
+      event.preventDefault()
+      const other = each[(next + each.length) % each.length]
+      picked(other)
+      other.focus()
+    })
+  })
+  return each
+}
+const picker = document.querySelector(".picker")
+const examples = tabs(picker, tab => { choose(examples, tab); history.replaceState(null, "", "#" + tab.dataset.name) })
+const open = () => choose(examples, examples.find(tab => "#" + tab.dataset.name === location.hash) || examples[0])
+picker.hidden = false
+open()
+addEventListener("hashchange", open)
+
+// Someone who wants to see the JSON wants it for every example
+const kinds = all(".kinds").map(list => tabs(list, tab => kinds.forEach(row => choose(row, row.find(other => other.dataset.kind === tab.dataset.kind)))))
+kinds.forEach(row => choose(row, row[0]))
+
+for (const button of all(".copy button")) button.addEventListener("click", async () => {
+  const code = button.parentElement.querySelector("code")
+  try {
+    await navigator.clipboard.writeText(code.textContent)
+    button.textContent = "Copied"
+  } catch {
+    getSelection().selectAllChildren(code)
+    button.textContent = "Selected"
+  }
+  setTimeout(() => { button.textContent = "Copy" }, 1600)
+})
+</script></body></html>

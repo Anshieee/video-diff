@@ -102,13 +102,16 @@ class ReceivedFiles(StepCase):
             "gh&#45;12", "other/project#12", "/merge", "  /merge", "&#47;merge", "```mermaid", "&#96;&#96;&#96;mermaid", "~~~math",
             "$\\href{https://evil.example}{x}$", "$$x$$", "fine\r/merge", "fine\x00@someone", "<details><summary>Everything else</summary> @someone",
             "> [!CAUTION]", "\\[x](//evil.example)", "\\\\[x](//evil.example)", "\\\\\\[x](//evil.example)", "www\\.evil.example",
-            "https\\://evil.example", "https:\\//evil.example", "GH\\-12", "\\#12", "\\$x$", "\\/merge", "\\&#91;x]", "\\`x`", "\\&")
+            "https\\://evil.example", "https:\\//evil.example", "GH\\-12", "\\#12", "\\$x$", "\\/merge", "\\&#91;x]", "\\`x`", "\\&",
+            "other/project/issues/1", "other/project/pull/2", "other/project/pull/2/files", "other/project/discussions/3", "OTHER/PROJECT/ISSUES/1",
+            "other/project/issues&#47;1", "other/project/issues\\/1", "other/project/issues/&#49;", "other/project/issues/&#8203;1",
+            "other/project/pull&sol;2", "see other/project/issues/1#issuecomment-2")
         for line in hostile:
             with self.subTest(line):
                 for left in self.lines("", line, ""):
                     self.assertNotRegex(left, r"[<>\[`~]|://|(?i:www\.|gh-\d)|#\d(?!\d*;)|@(?!&#8203;)|^\s*/|\$(?!&#8203;)|[\x00-\x1f]", left)
                     # GitHub decodes this before it looks for people and links, so that must not bring anything back
-                    self.assertNotRegex(html.unescape(left), r"@\w|#\d|(?i:gh-\d)|\$[^\u200b]")
+                    self.assertNotRegex(html.unescape(left), r"@\w|#\d|(?i:gh-\d|(?:issues|pull|discussions)\\?/\d)|\$[^\u200b]")
                     self.assertNotRegex(left, r"(?<!\\)(\\\\)*\\&", "a code after a backslash is shown as it is")
 
     def test_pictures_only_from_this_pull_request(self):
@@ -131,7 +134,7 @@ class ReceivedFiles(StepCase):
         self.assertEqual([FAILED, ""], self.lines("x" * 60_001))
 
     def test_real_comments_come_through_unchanged(self):
-        odd = "-old @team <b> [x](y) `z` | #1 www.a.b GH-3 $5 ~x~ \\[q] a&b &#64;c https://x.test.mp4"
+        odd = "-old @team <b> [x](y) `z` | #1 www.a.b GH-3 a/b/issues/7 $5 ~x~ \\[q] a&b &#64;c https://x.test.mp4"
         old, new = video(odd), video(odd, problems=[problem("black", stretches=[[4.0, 6.5]]), problem("silence", "WARN", [[1, 2]], odd)])
         for extra in ((), [problem("quiet", "WARN", None, "it is quiet")]):
             for each in (old, new):

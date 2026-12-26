@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import NamedTuple, Optional
 
 from .compare import other_length, size_of
-from .decode import BLOCKS, GRAY, THUMB_SIZE, THUMBS, play, temporary_folder
+from .decode import BLOCKS, COLOUR, GRAY, THUMB_SIZE, THUMBS, play, temporary_folder
 from .scene_align import Moment as SceneMoment
 from .tools import LOCAL_AND_PIPE, LOCAL_ONLY, NUMBER, helpers, run
 from .words import clock, span
@@ -14,6 +14,8 @@ from .words import clock, span
 MAX_PICTURES = 5
 CHANGED_PIXEL = 40    # out of 255: re-encoding the same picture stays well under this
 CHANGED_SHARE = 0.002  # this much of the picture has to change before it is worth showing
+CHANGED_COLOUR = 30    # the same two for a change of colour alone, such as cyan text turning pink. As in scene_align.py
+COLOUR_SHARE = 0.004
 SOFT_PIXEL = 8         # a softer change, such as a warmer colour: averaged over big blocks, re-encoding stays under this
 SOFT_SHARE = 0.05      # and it has to cover this much of the picture
 MAX_CHANGES = 3        # scenes to show when nothing got worse but the picture changed
@@ -52,7 +54,7 @@ class Moment(NamedTuple):
     scene (scene_align.Moment | None): what changed there and where to look in each video, if the scenes were compared.
     ahead (float | None): for a moment without a scene: how many seconds later the same scene is in the old video.
         None if the old video does not have it.
-    sure (bool): False if nobody knows where that is in the old video, so the same time is shown.
+    sure (bool): False if nobody knows for sure where that is in the old video, so the best guess or the same time is shown.
     """
     at: float
     title: str
@@ -107,6 +109,9 @@ def placed(moments, found):
         if not found or not found.covers(moment.at):
             return moment._replace(sure=False)
         was = found.old_time(moment.at)
+        guess = found.guess(moment.at) if was is None else None
+        if guess is not None:
+            return moment._replace(ahead=guess - moment.at, sure=False)
         return moment._replace(ahead=None if was is None else was - moment.at)
     return [place(moment) for moment in moments]
 
@@ -288,8 +293,11 @@ def biggest_changes(old, new, frames=None):
                     path.write_bytes(copy)
                 yield (path, "null", 0) if copy else (video["path"], graph, video["seconds"])
 
-        gray = list(small("gray", GRAY))
-        changed = clear_changes(*gray)
+        gray, colour = list(small("gray", GRAY)), list(small("colour", COLOUR))
+        brightness, colours = pool.submit(clear_changes, *gray), pool.submit(colour_changes, *colour)
+        changed = brightness.result()
+        for at, share in colours.result().items():  # a colour counts for less, because saving a video again blurs it more
+            changed[at] = max(changed.get(at, 0), share * CHANGED_SHARE / COLOUR_SHARE)
         ranking = sorted((at for at in changed if changed[at] >= CHANGED_SHARE), key=lambda at: (-changed[at], at))
         if not ranking:  # nothing stands out, so look for a soft change over a large area
             changed = soft_changes(*small("blocks", BLOCKS))
@@ -350,12 +358,22 @@ def movement(source):
 
 def soft_changes(old, new):
     """{time: share of the picture with a slightly different colour or brightness}, twice a second."""
-    over = f"'255*gt(val,{SOFT_PIXEL})'"
+    return most_changed("YUV", SOFT_PIXEL, old, new)
+
+
+def colour_changes(old, new):
+    """{time: share of the picture with a clearly different colour, however bright it is}, twice a second."""
+    return most_changed("UV", CHANGED_COLOUR, old, new)
+
+
+def most_changed(planes, limit, old, new):
+    """How much of the picture differs by more than the limit in the brightness (Y) or the colours (U, V), whichever is most."""
+    over = f"'255*gt(val,{limit})'"
     text = blend(f"[a][b]{DIFFERENCE},lut=y={over}:u={over}:v={over},signalstats,metadata=print:file=-", (old, new))
     found = {}
     for frame in text.split("frame:")[1:]:
         at = re.search(r"pts_time:" + NUMBER, frame)
-        levels = re.findall(r"signalstats\.[YUV]AVG=" + NUMBER, frame)
+        levels = re.findall(rf"signalstats\.[{planes}]AVG=" + NUMBER, frame)
         if at and levels:
             found[round(float(at[1]) * 2) / 2] = max(map(float, levels)) / 255
     return found

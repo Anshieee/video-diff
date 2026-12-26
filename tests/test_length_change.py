@@ -16,7 +16,7 @@ REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 from tests import test_scene_align as made  # noqa: E402
 from tests.test_report import Page  # noqa: E402
-from tests.test_scene_align import CHART, END, INTRO, QUOTE, SLIDE, STORY, TITLE, ffmpeg, longer, scene  # noqa: E402
+from tests.test_scene_align import CHART, END, INTRO, QUOTE, SLIDE, STORY, TITLE, box, ffmpeg, longer, scene  # noqa: E402
 from video_diff import cli, page, pictures, scene_align  # noqa: E402
 
 TALL = 360, 640
@@ -213,6 +213,27 @@ class NextToAProblem(LengthCase):
         for name in ("pin", "chip", "shot", "card"):
             self.assertEqual(["4.000"], [f"{float(button['data-old-at']):.3f}" for button in html.having(name)], name)
         self.assertTrue(html.data["tracks"])
+
+    def test_a_new_scene_right_next_to_the_black_one(self):
+        """The new scene can take the place of the one that broke. Then the old video did have it, so nothing may say that it did not."""
+        dark, card = scene("0x182040", 2, box(200, 190, 240, 6)), scene("0x101830", 2, box(220, 120, 200, 120))
+        for name, scenes, start, end in (("intro before", [dark, scene("black", 2.5), CHART, QUOTE, END], 0, 2.5),
+                                         ("after the first", [scene("black", 2.5), dark, CHART, QUOTE, END], 0, 2.5),
+                                         ("before the last", [TITLE, CHART, QUOTE, card, scene("black", 2)], 8.5, 10.5),
+                                         ("ending", [TITLE, CHART, QUOTE, scene("black", 2), card], 8.5, 10.5)):
+            with self.subTest(name):
+                data, comment, html, printed = self.compare(self.with_sound(STORY), self.with_sound(scenes), code=1)
+                self.assertEqual([None], [moment["old_at"] for moment in data["moments"]])
+                for text in (data["note"], printed, html.words):
+                    self.assertIn("The picture before may be of another scene", text)
+                self.assertIn("![Before may be another scene, after at ", comment)
+                self.assertNotIn("The old video does not have this scene", html.words)
+                spot, = html.data["spots"]
+                self.assertIsNone(spot["missing"])
+                self.assertTrue(start <= spot["old_at"] <= end, spot)
+                self.assertLess(self.share(1, GREY, "before", wide=True), 0.1, "NOT IN THIS VERSION")
+                ends = [track for track in html.data["tracks"] if track[0] > spot["at"]][0]
+                self.assertTrue(start - 0.1 <= spot["at"] + ends[1] <= end, "playing to it shows the same scene")
 
     def test_nobody_knows_where_the_black_scene_was(self):
         old, new = self.with_sound(STORY), self.with_sound([INTRO, TITLE, scene("black", 3), QUOTE, END])

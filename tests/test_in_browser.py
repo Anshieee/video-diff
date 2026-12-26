@@ -29,6 +29,11 @@ PROBE = """
 const wait = ms => new Promise(done => setTimeout(done, ms))
 const all = query => [...document.querySelectorAll(query)]
 const spot = element => { const r = element.getBoundingClientRect(); return [r.left, r.top, r.right, r.bottom] }
+// Which video you see at this share of the width, halfway down, and whether its message covers it
+const seen = across => { const [left, top, right, bottom] = spot(all("figure")[1].querySelector(".screen"))
+  const hit = document.elementsFromPoint(left + (right - left) * across, top + (bottom - top) * 0.3).find(e => e.closest(".screen")), figure = hit && hit.closest("figure")
+  return figure && [figure.className.split(" ")[0], !!hit.closest(".message")] }
+const written = element => { const range = document.createRange(); range.selectNodeContents(element); const r = range.getBoundingClientRect(); return [r.left, r.top, r.right, r.bottom] }
 async function until(ready) { for (let n = 0; n < 100 && !ready(); n++) await wait(50) }
 addEventListener("load", async () => {
   const videos = all("video"), steps = []
@@ -37,7 +42,8 @@ addEventListener("load", async () => {
   for (const pin of all(".pin")) {
     pin.click()
     await until(() => videos.every(v => !v.seeking))
-    steps.push({ labels: all("figcaption").map(spot), words: all("figcaption").map(c => c.innerText.replace(/\\s+/g, " ").trim()),
+    scrollTo(0, 0)
+    steps.push({ seen: [seen(0.2), seen(0.8)], messages: all(".absent .message.missing").map(written), wipe: spot(document.getElementById("wipe")), labels: all("figcaption").map(spot), words: all("figcaption").map(c => c.innerText.replace(/\\s+/g, " ").trim()),
       figures: all("figure").map(spot), times: videos.map(v => v.currentTime), absent: all("figure").map(f => f.classList.contains("absent")) })
   }
   parent.postMessage({ size: [innerWidth, innerHeight], wide: document.documentElement.scrollWidth, split: !!document.querySelector(".split"),
@@ -63,6 +69,58 @@ def overlap(a, b):
     """How many pixels two boxes share across, if they also share some down."""
     across, down = min(a[2], b[2]) - max(a[0], b[0]), min(a[3], b[3]) - max(a[1], b[1])
     return max(0, across) if down > 0 else 0
+
+
+# The same for docs/showcase.html: open every example and both of its tabs, and look for pictures that are missing and parts that overlap
+SHOWCASE_PROBE = """
+addEventListener("load", () => {
+  const all = (query, inside = document) => [...inside.querySelectorAll(query)], steps = []
+  const spot = element => { const r = element.getBoundingClientRect(); return [r.left, r.top, r.right, r.bottom] }
+  for (const example of all(".picker button")) for (const number of [0, 1]) {
+    example.click()
+    const panel = all("main > section").filter(section => !section.hidden)
+    all(".kinds button", panel[0])[number].click()
+    if (panel[0].querySelector("details")) panel[0].querySelector("details").open = true
+    const parts = all("header > *, h1, .hero p, .picker button, main h2, main section > p, .shown > *, .kinds button, .body > *, pre, .copy button, .run h2, .run h3, .run p, footer")
+      .filter(element => element.offsetParent && !element.closest("[hidden]")).map(e => [e.tagName + ":" + e.textContent.slice(0, 30), spot(e)])
+    steps.push({ example: example.dataset.name, panels: panel.map(p => p.id), json: !!all("pre.data", panel[0]).find(p => p.offsetParent), parts,
+      broken: all("img", panel[0]).filter(i => !i.complete || !i.naturalWidth).map(i => i.src), wide: document.documentElement.scrollWidth })
+  }
+  parent.postMessage({ size: [innerWidth, innerHeight], steps }, "*")
+})
+"""
+
+
+@unittest.skipUnless(CHROME, "needs Chrome")
+class Showcase(unittest.TestCase):
+    def test_every_example_opens_and_nothing_overlaps(self):
+        page = REPO / "docs/showcase.html"
+        document, logged = browse(page)  # with its own policy
+        self.assertEqual([], logged)
+        self.assertIn('<html lang="en" class="js">', document, "the script did not run")
+        with tempfile.TemporaryDirectory() as name:
+            folder = Path(name)
+            for picture in page.parent.glob("*.jpg"):
+                shutil.copy(picture, folder)
+            text, count = re.subn(r'<meta http-equiv="Content-Security-Policy"[^>]*>', "", page.read_text(encoding="utf-8"))
+            self.assertEqual(1, count)
+            (folder / "probe.html").write_text(text.replace("</body>", f"<script>{SHOWCASE_PROBE}</script></body>"), encoding="utf-8")
+            for size in (*LAPTOPS, (768, 1000), PHONE, (320, 568)):
+                with self.subTest(size):
+                    (folder / "around.html").write_text(AROUND % ("probe.html", *size), encoding="utf-8")
+                    document, logged = browse(folder / "around.html")
+                    self.assertEqual([], logged)
+                    found = json.loads(html.unescape(re.search(r'<pre id="found">(.*?)</pre>', document, re.S)[1]))
+                    self.assertEqual(8, len(found["steps"]))
+                    for number, step in enumerate(found["steps"]):
+                        self.assertEqual(([f"example-{step['example']}"], bool(number % 2)), (step["panels"], step["json"]))
+                        self.assertEqual([], step["broken"])
+                        self.assertLessEqual(step["wide"], size[0], "the page scrolls sideways")
+                        boxes = step["parts"]
+                        for n, (one, a) in enumerate(boxes):
+                            for other, b in boxes[n + 1:]:
+                                down = min(a[3], b[3]) - max(a[1], b[1])
+                                self.assertFalse(overlap(a, b) > 1 and down > 1, f"{one!r} and {other!r} overlap in {step['example']}: {a} {b}")
 
 
 @unittest.skipUnless(CHROME, "needs Chrome")
@@ -114,6 +172,19 @@ class InBrowser(LengthCase):
             self.assertAlmostEqual(4, step["times"][0], delta=0.1, msg="CHART was from 2.5 to 5.5")
             self.assertAlmostEqual(6, step["times"][1], delta=0.1)
             self.assertEqual([False, False], step["absent"])
+
+    def test_a_scene_that_only_one_video_has_can_be_seen_in_split_view(self):
+        """Its own half shows the scene, and only the other half says that it has none."""
+        short, long = self.with_sound(STORY, size=TALL), self.with_sound([INTRO] + STORY, size=TALL)
+        for old, new, seen in ((short, long, [["before", True], ["after", False]]), (long, short, [["before", False], ["after", True]])):
+            self.compare(old, new)
+            for size in (LAPTOPS[0], PHONE):
+                with self.subTest(seen=seen, size=size):
+                    step, = self.measure(size)["steps"]
+                    self.assertEqual(seen, step["seen"])
+                    (left, top, right, bottom), = step["messages"]
+                    middle = (step["wipe"][0] + step["wipe"][2]) / 2
+                    self.assertTrue(right <= middle - 17 or left >= middle + 17, "the handle covers the text")
 
     @staticmethod
     def edited():

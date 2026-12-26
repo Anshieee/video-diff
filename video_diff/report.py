@@ -2,6 +2,7 @@
 import re
 
 from . import __version__
+from .compare import rate_change
 from .page import BOX_NOTE, names_folders, page_text  # noqa: F401  (cli.py uses the last two from here)
 from .pictures import Moment
 from .words import FIXES, clock, printable, sentence
@@ -35,6 +36,7 @@ def safe(text):
     text = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
     text = re.sub(r"([\\*_()\]|!])", r"\\\1", text)
     text = re.sub(r"#(?=\d)", "#" + GAP, text)  # issues
+    text = re.sub(r"(?i)(issues|pull|discussions)(\\?/)(?=\d)", rf"\1\2{GAP}", text)  # owner/project/issues/12
     text = re.sub(r"(?i)(gh)-(?=\d)", rf"\1{GAP}-", text)
     text = re.sub(r"[\[`~]", lambda sign: f"&#{ord(sign[0])};", text)  # links, pictures and code
     text = re.sub(r"(?i)(www)\.", r"\1&#46;", text.replace("://", "&#58;//"))
@@ -96,6 +98,7 @@ def comment_text(result, old, new, pictures, picture_url="", linked=True):
     details += plain_list("Fixed by this change", result["groups"]["fixed"])
     if old:
         details += [f"Length: {clock(old['seconds'], True)} before, {clock(new['seconds'], True)} after. "
+                    + (f"Frame rate: {old['fps']:g} fps before, {new['fps']:g} after. " if rate_change(old, new) else "") +
                     f"Files: {safe(old['path'].name)}, {safe(new['path'].name)}", ""]
     details += checks_table(old, new)
     lines += ["", "<details><summary>Everything else</summary>", "", *details, "</details>"]
@@ -108,7 +111,7 @@ def summary(result, old, new, pictures, page, comment):
     """What programs and coding agents get. Only plain file names, so it is safe to share."""
     def video(data):
         return data and {"file": printable(data["path"].name), "seconds": data["seconds"], "width": data["width"],
-                         "height": data["height"]}
+                         "height": data["height"], "fps": data.get("fps")}
 
     def problems(group):
         return [{"id": p["id"], "level": p["level"], "text": sentence(p), "fix": FIXES.get(p["id"]),
@@ -122,7 +125,7 @@ def summary(result, old, new, pictures, page, comment):
                 "new_at": None if new_at is None else round(new_at, 3)}
 
     return {"video_diff": __version__, "status": result["status"], "exit_code": result["exit_code"],
-            "verdict": printable(result["verdict"]), "note": result["note"],
+            "verdict": printable(result["verdict"]), "note": printable(result["note"]),
             "error": printable(result["verdict"]) if result["status"] == "error" else None, "old": video(old), "new": video(new),
             "new_problems": problems("new"), "fixed_problems": problems("fixed"), "older_problems": problems("existing"),
             "moments": [place(Moment(*moment)) for moment in result.get("moments", [])],
@@ -154,8 +157,8 @@ def plain_lines(result):
 
 
 def terminal_text(result, old, new, pictures, folder, page, comment):
-    lines = [printable(headline(result)), *(f"   {line}" for line in plain_lines(result))]
-    lines += [f"   {printable(line)}." for line in result.get("lines", [])]
+    lines = [headline(result), *(f"   {line}" for line in plain_lines(result))]
+    lines += [f"   {line}." for line in result.get("lines", [])]
     if result["note"]:
         lines.append(f"   {result['note']}")
     spots = [moment for moment in map(lambda m: Moment(*m), result["moments"]) if not moment.scene]  # the lines above have the rest
@@ -164,13 +167,16 @@ def terminal_text(result, old, new, pictures, folder, page, comment):
     lines.append("")
     for name, video in (("Before", old), ("After", new)):
         if video:
-            lines.append(f"{name + ':':<14}{printable(video['path'].name)}  ({video['width']}x{video['height']}, "
+            lines.append(f"{name + ':':<14}{video['path'].name}  ({video['width']}x{video['height']}, "
                          f"{clock(video['seconds'], True)})")
     if pictures:
         more = f" to {pictures[-1][0]}" if len(pictures) > 1 else ""
         lines.append(f"{'Pictures:':<14}{folder / pictures[0][0]}{more}")
     if comment:
         lines.append(f"{'Comment:':<14}{folder / comment}")
-    lines.append(f"{'Side by side:' if old else 'Page:':<14}{folder / page}" if page else
-                 f"\nAdd --page to watch {'both videos side by side' if old else 'the video'} in your browser.")
-    return "\n".join(lines)
+    if page:
+        lines.append(f"{'Side by side:' if old else 'Page:':<14}{folder / page}")
+    else:
+        lines += ["", f"Add --page to watch {'both videos side by side' if old else 'the video'} in your browser."]
+    # A file or folder name can hold codes that change what a terminal shows, such as one that wipes the line above.
+    return "\n".join(map(printable, lines))
