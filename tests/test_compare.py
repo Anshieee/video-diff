@@ -193,9 +193,11 @@ class EndToEnd(unittest.TestCase):
         real, cache = checker.check, {}
 
         def cached(video):
-            if video not in cache:
-                cache[video] = real(video)
-            return cache[video]
+            stat = Path(video).stat()
+            key = (str(video), stat.st_mtime_ns, stat.st_size)
+            if key not in cache:
+                cache[key] = real(video)
+            return cache[key]
         patch = mock.patch.object(checker, "check", cached)
         patch.start()
         cls.addClassCleanup(cls.folder.cleanup)
@@ -431,7 +433,7 @@ class EndToEnd(unittest.TestCase):
 
     def test_picture_waits_until_an_animation_has_settled(self):
         # The wide bar covers more of the picture while it slides past, but the small one is there to stay.
-        plain = self.work / "plain.mp4"
+        plain = self.work / "slide_plain.mp4"
         subprocess.run(["ffmpeg", "-v", "error", "-nostdin", "-y", "-f", "lavfi", "-i", "color=0x1d2b64:s=1080x1920:r=10:d=8",
                         "-c:v", "libx264", "-preset", "ultrafast", str(plain)], check=True)
         slide = self.work / "slide.mp4"
