@@ -7,11 +7,16 @@ on:
   pull_request:
   workflow_dispatch:
 
-permissions:
-  contents: read
+permissions: {}
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   test:
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -22,8 +27,25 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+      # The same step as in check.yml, so it is tried on every system in the list above.
       - name: Install ffmpeg
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends ffmpeg && ffmpeg -version | head -n 1
+        timeout-minutes: 9
+        run: |
+          have_ffmpeg() { ffmpeg -version > /dev/null 2>&1 && ffprobe -version > /dev/null 2>&1; }
+          have_ffmpeg && exit 0
+          # A slow download server can hang for a very long time, so stop waiting and try again.
+          for wait in 5 10 0; do
+            sudo dpkg --configure -a || true # repairs an install that was stopped halfway
+            sudo timeout -k 5 60 apt-get update -qq &&
+              sudo timeout -k 5 90 env DEBIAN_FRONTEND=noninteractive \
+                apt-get install -y -qq --no-install-recommends ffmpeg &&
+              have_ffmpeg && exit 0
+            sleep "$wait"
+          done
+          echo "::error::Could not install ffmpeg."
+          exit 1
+      - name: Show the ffmpeg version
+        run: ffmpeg -version
       - name: Run all tests
         run: python3 -m unittest discover -s tests -v
       - name: Install it with pip and catch the broken demo video

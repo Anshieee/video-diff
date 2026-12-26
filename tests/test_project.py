@@ -13,7 +13,40 @@ REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 from video_diff import cli, report, tools  # noqa: E402
 
-WORKFLOW = (REPO / ".github/workflows/check.yml").read_text(encoding="utf-8")
+WORKFLOWS = {path.name: path.read_text(encoding="utf-8") for path in sorted((REPO / ".github/workflows").glob("*.y*ml"))}
+WORKFLOW = WORKFLOWS["check.yml"]
+RECIPES = ("HyperFrames", "Remotion", "OpenMontage", "Manim")
+
+
+def blocks(text, key):
+    """Return [(indent, content)] for each `key:` in a workflow, with every line that belongs to it."""
+    found, lines = [], text.split("\n")
+    for number, line in enumerate(lines):
+        match = re.match(rf"( *(?:- )?){key}:(.*)$", line)
+        if match:
+            indent, body = len(match[1]), [match[2]]
+            for later in lines[number + 1:]:
+                if later.strip() and len(later) - len(later.lstrip()) <= indent:
+                    break
+                body.append(later)
+            found.append((indent, "\n".join(body).strip()))
+    return found
+
+
+def access(text):
+    """Return the permissions in a block, without comments."""
+    return re.findall(r"^\s*([a-z-]+: [a-z]+)", text, re.M)
+
+
+def jobs(text):
+    """Return {job name: its text}."""
+    parts = re.split(r"^  ([a-z-]+):\n", text.split("\njobs:\n")[1], flags=re.M)
+    return dict(zip(parts[1::2], parts[2::2]))
+
+
+def steps(job):
+    """Return the text of each step in a job."""
+    return re.split(r"^      - ", job.split("    steps:\n")[1], flags=re.M)[1:]
 
 
 class Demo(unittest.TestCase):
@@ -68,7 +101,99 @@ class Workflow(unittest.TestCase):
         self.assertIn(b"Could not check", clean(comment__md=b"buy now")["comment.md"])
 
 
+class Security(unittest.TestCase):
+    """What keeps a stranger's pull request from doing harm. Read the comments in check.yml before changing these."""
+
+    def test_the_helpers_see_what_they_should(self):
+        self.assertEqual(blocks("  - run: a\n    env: b\n", "run"), [(4, "a")])
+        self.assertEqual(blocks("  run: |\n    a\n\n    ${{ inputs.b }}\n  env: c\n", "run"), [(2, "|\n    a\n\n    ${{ inputs.b }}")])
+        self.assertEqual(list(jobs(WORKFLOW)), ["check", "comment"])
+        self.assertEqual({name: len(blocks(text, "run")) for name, text in WORKFLOWS.items()},
+                         {name: text.count("run: ") for name, text in WORKFLOWS.items()})
+
+    def test_no_values_are_pasted_into_shell_commands(self):
+        # "${{ }}" is filled in before the shell starts, so a pull request title or an input could become a command.
+        for name, text in WORKFLOWS.items():
+            for _, script in blocks(text, "run"):
+                self.assertNotIn("${{", script, f"{name}: pass it through env: instead")
+
+    def test_every_job_has_only_the_access_it_needs(self):
+        expected = {
+            "check.yml": {"check": ["contents: read"], "comment": ["contents: write", "pull-requests: write"]},
+            "tests.yml": {"test": ["contents: read"]},
+            "video-diff.yml": {"video": ["contents: write", "pull-requests: write"]},  # the most check.yml may hand out
+        }
+        self.assertEqual(sorted(WORKFLOWS), sorted(expected))
+        for name, text in WORKFLOWS.items():
+            self.assertIn("\npermissions: {}\n", text, name)
+            found = {job: [access(body) for _, body in blocks(part, "permissions")] for job, part in jobs(text).items()}
+            self.assertEqual(found, {job: [rights] for job, rights in expected[name].items()}, name)
+
+    def test_the_job_that_can_write_runs_nothing_from_the_pull_request(self):
+        parts = jobs(WORKFLOW)
+        self.assertNotRegex(parts["comment"], r"inputs\.|actions/checkout|SETUP|RENDER|\beval\b|bash -c")
+        self.assertEqual(re.findall(r"uses: ([^@]+)@", parts["comment"]), ["actions/download-artifact"])
+        self.assertIn("github.event.pull_request.head.repo.full_name == github.repository", parts["comment"].split("steps:")[0])
+
+    def test_the_token_reaches_only_the_steps_that_post(self):
+        parts = jobs(WORKFLOW)
+        self.assertNotRegex("".join(WORKFLOWS.values()), r"secrets[.:\[]")
+        self.assertNotIn("github.token", parts["check"])
+        with_token = [step.split("\n")[0] for step in steps(parts["comment"]) if "github.token" in step]
+        self.assertEqual(with_token, ["name: Publish the pictures", "name: Create or update the comment"])
+        self.assertEqual(parts["comment"].count("github.token"), len(with_token), "not for the whole job")
+
+    def test_downloaded_code_never_keeps_the_token(self):
+        for name, text in WORKFLOWS.items():
+            for job in jobs(text).values():
+                for step in steps(job) if "    steps:\n" in job else ():
+                    if "actions/checkout@" in step:
+                        self.assertIn("persist-credentials: false", step, name)
+
+    def test_only_safe_events_start_a_workflow(self):
+        for name, text in WORKFLOWS.items():
+            events = text.split("\npermissions:")[0]
+            self.assertNotRegex(events, r"pull_request_target|workflow_run|issue_comment", name)
+        self.assertIn("if: github.event_name != 'pull_request'\n", steps(jobs(WORKFLOW)["check"])[0])
+        self.assertIn("exit 1", steps(jobs(WORKFLOW)["check"])[0])
+        self.assertIn("github.event_name == 'pull_request'", jobs(WORKFLOW)["comment"])
+
+    def test_actions_are_pinned_to_a_commit(self):
+        for name, text in WORKFLOWS.items():
+            for used in re.findall(r"uses: (\S+)", text):
+                if not used.startswith("kc975/video-diff/"):
+                    self.assertRegex(used, r"@[0-9a-f]{40}$", name)
+
+    def test_the_tests_try_the_same_ffmpeg_install(self):
+        script = [[body for _, body in blocks(WORKFLOWS[name], "run") if "apt-get" in body] for name in ("check.yml", "tests.yml")]
+        self.assertEqual(len(script[0]), 1)
+        self.assertEqual(script[0], script[1])
+
+
 class Instructions(unittest.TestCase):
+    def test_the_recipes_are_complete_and_safe(self):
+        readme = (REPO / "README.md").read_text(encoding="utf-8")
+        inputs = set(re.findall(r"^      ([a-z]+):$", WORKFLOW.split("\npermissions:")[0], re.M))
+        self.assertEqual(inputs, {"render", "video", "setup", "folder", "minutes"})
+        recipes = {tool: re.search(rf"<summary><b>{tool}</b>.*?```yaml\n(.*?)```", readme, re.S)[1] for tool in RECIPES}
+        for tool, text in recipes.items():
+            self.assertIn("\non: pull_request\npermissions: {}\n", text, tool)
+            self.assertIn("uses: kc975/video-diff/.github/workflows/check.yml@", text, tool)
+            self.assertEqual(access(blocks(text, "permissions")[1][1]), ["contents: write", "pull-requests: write"], tool)
+            given = set(re.findall(r"^      ([a-z]+):", text.split("    with:\n")[1], re.M))
+            self.assertTrue({"render", "video"} <= given <= inputs, (tool, given))
+        self.assertEqual(len(recipes), len(re.findall("```yaml", readme)))
+
+    def test_nothing_is_left_to_do_in_the_docs(self):
+        for name in ("README.md", "SKILL.md"):
+            self.assertNotRegex((REPO / name).read_text(encoding="utf-8"), r"TODO|TBD|FIXME", name)
+
+    def test_the_skill_covers_the_same_tools_and_every_status(self):
+        skill = (REPO / "SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("video-diff old.mp4 new.mp4 --json --page", skill)
+        for word in (*RECIPES, cli.RESULT, "`ok`", "`changed`", "`warn`", "`fail`", "`first_run`", "`error`"):
+            self.assertIn(word, skill)
+
     def test_commands_and_options_in_the_docs_exist(self):
         options = {name for action in cli.build_parser()._actions for name in action.option_strings}
         for name in ("README.md", "SKILL.md"):

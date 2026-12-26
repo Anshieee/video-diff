@@ -44,6 +44,13 @@ jobs:
       PR_NUMBER: ${{ github.event.pull_request.number }}
       HEAD_SHA: ${{ github.event.pull_request.head.sha }}
     steps:
+      # Others, such as pull_request_target, can hand secrets and write access to code from strangers.
+      - name: Accept only the pull_request event
+        if: github.event_name != 'pull_request'
+        run: |
+          echo "::error::Start this check with 'on: pull_request'. Other events are not safe or not supported."
+          exit 1
+
       - name: Get the new code (the pull request merged into its base)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -62,7 +69,8 @@ jobs:
           path: base
           persist-credentials: false
 
-      # From this file's own project and version, so a pull request can't change how it is judged.
+      # From this file's own project and version, not from the pull request. The project's code runs on the same machine,
+      # so the result is only as trustworthy as that code. The job below treats it that way.
       - name: Get video-diff
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -72,15 +80,20 @@ jobs:
           persist-credentials: false
 
       - name: Install ffmpeg
-        timeout-minutes: 8
+        timeout-minutes: 9
         run: |
+          have_ffmpeg() { ffmpeg -version > /dev/null 2>&1 && ffprobe -version > /dev/null 2>&1; }
+          have_ffmpeg && exit 0
           # A slow download server can hang for a very long time, so stop waiting and try again.
-          for attempt in 1 2 3; do
-            sudo dpkg --configure -a
-            sudo timeout 60 apt-get update -qq &&
-              sudo timeout 90 apt-get install -y -qq --no-install-recommends ffmpeg && exit 0
-            sleep 5
+          for wait in 5 10 0; do
+            sudo dpkg --configure -a || true # repairs an install that was stopped halfway
+            sudo timeout -k 5 60 apt-get update -qq &&
+              sudo timeout -k 5 90 env DEBIAN_FRONTEND=noninteractive \
+                apt-get install -y -qq --no-install-recommends ffmpeg &&
+              have_ffmpeg && exit 0
+            sleep "$wait"
           done
+          echo "::error::Could not install ffmpeg."
           exit 1
 
       # A failed render must not stop the job: the comment has to say what happened.
@@ -146,15 +159,14 @@ jobs:
   comment:
     needs: check
     if: >-
-      !cancelled() && github.actor != 'dependabot[bot]' &&
+      !cancelled() && github.event_name == 'pull_request' && github.actor != 'dependabot[bot]' &&
       github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       contents: write # pushes pictures to the video-diff-pictures branch
       pull-requests: write # creates or updates the one comment
-    env:
-      GH_TOKEN: ${{ github.token }}
+    env: # the token is only given to the two steps that need it
       PR_NUMBER: ${{ github.event.pull_request.number }}
       HEAD_SHA: ${{ github.event.pull_request.head.sha }}
     steps:
@@ -200,6 +212,8 @@ jobs:
           PYTHON
 
       - name: Publish the pictures
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           compgen -G "$RUNNER_TEMP/clean/*.jpg" > /dev/null || exit 0
           auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')
@@ -210,7 +224,7 @@ jobs:
             git init -q
             git config user.name "github-actions[bot]"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git config http.extraheader "AUTHORIZATION: basic $auth"
+            git config "http.$GITHUB_SERVER_URL/.extraheader" "AUTHORIZATION: basic $auth"
             git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
             if git fetch -q --depth=1 origin video-diff-pictures; then
               git checkout -q -b video-diff-pictures FETCH_HEAD
@@ -230,6 +244,8 @@ jobs:
 
       - name: Create or update the comment
         if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           ids=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" --jq \
             '.[] | select(.user.login == "github-actions[bot]" and (.body | startswith("<!-- video-diff -->"))) | .id')

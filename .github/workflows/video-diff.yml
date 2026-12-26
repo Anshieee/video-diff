@@ -10,6 +10,7 @@ jobs:
     permissions:
       contents: write # saves the pictures on a branch of their own
       pull-requests: write # leaves the comment
+    # This project trusts its own main branch. In yours, a full commit instead of "main" is safer.
     uses: kc975/video-diff/.github/workflows/check.yml@main
     with:
       render: python3 demo/render.py demo/scenes.json out/video.mp4

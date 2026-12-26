@@ -71,7 +71,7 @@ video-diff old.mp4 out/video.mp4 --page
 | Option | What it does |
 |---|---|
 | `--page` | Saves `before-after.html`, which plays both videos side by side |
-| `--json` | Prints the result as JSON, for scripts and coding agents |
+| `--json` | Prints the result as JSON, for scripts and coding agents. It is always saved as `video-diff.json` too |
 | `--comment` | Saves `comment.md`, a summary for a pull request |
 | `--no-pictures` | Skips the before/after pictures |
 | `--out DIR` | Saves the results somewhere other than `video-diff-out` |
@@ -122,7 +122,40 @@ For any other agent, add a line to its instructions file: "After changing video 
 
 ## Check every pull request
 
-Save this in your own project as `.github/workflows/video-diff.yml`, and change the last three lines:
+It renders the video from the old code and from the new code, and leaves one comment with before/after pictures. No keys or secrets are needed.
+
+Open your tool below, save the recipe in your own project as `.github/workflows/video-diff.yml`, and change the lines under `with:` to fit your video.
+
+> **How far these are tested:** each `render` line made a real video on a Mac on December 25, 2026. None of them has run on GitHub's Linux machines yet, so try yours on one pull request before you rely on it.
+
+<details>
+<summary><b>HyperFrames</b></summary>
+
+```yaml
+name: Video diff
+on: pull_request
+permissions: {}
+jobs:
+  video:
+    permissions:
+      contents: write # saves the pictures on a branch of their own
+      pull-requests: write # leaves the comment
+    uses: kc975/video-diff/.github/workflows/check.yml@main
+    with:
+      render: npx --yes hyperframes@0.10.74 render . -o out/video.mp4 --quality draft --workers 1 --strict
+      video: out/video.mp4
+```
+
+- **Keep `-o`.** Without it the file name contains the date and time, so the check can't find the video.
+- `--strict` also fails the render on lint errors. Leave it out if you only want the comparison.
+- It needs Node 22.19 or newer, which GitHub's machine has, and downloads its own Chrome on the first render.
+- The starter template loads GSAP from the internet, so an outage there can break a render.
+- If your project is not at the top of the repository, add `folder: path/to/project`.
+
+</details>
+
+<details>
+<summary><b>Remotion</b></summary>
 
 ```yaml
 name: Video diff
@@ -136,31 +169,94 @@ jobs:
     uses: kc975/video-diff/.github/workflows/check.yml@main
     with:
       setup: npm ci
-      render: npx remotion render MyVideo out/video.mp4
+      render: npx remotion render MyComp out/video.mp4 --concurrency=1
       video: out/video.mp4
 ```
 
-It renders the video from the old code and from the new code, and leaves one comment with before/after pictures.
+- **Change `MyComp`** to the ID of your composition. `npx remotion compositions` lists them.
+- `npm ci` needs a `package-lock.json` in your repository.
+- Remotion downloads its own Chrome. If that will not start, install the [Linux libraries it lists](https://www.remotion.dev/docs/miscellaneous/linux-dependencies) in `setup`. That list does not cover Ubuntu 26.04 yet, which is what GitHub's machine runs.
+- Check your spelling: a mistyped option such as `--concurency=1` only prints a warning.
+- Remotion itself needs a [paid licence](https://www.remotion.dev/docs/license) in companies with more than three people.
+
+</details>
+
+<details>
+<summary><b>OpenMontage</b></summary>
+
+```yaml
+name: Video diff
+on: pull_request
+permissions: {}
+jobs:
+  video:
+    permissions:
+      contents: write # saves the pictures on a branch of their own
+      pull-requests: write # leaves the comment
+    uses: kc975/video-diff/.github/workflows/check.yml@main
+    with:
+      folder: remotion-composer
+      setup: npm ci
+      render: npx remotion render src/index.tsx Explainer out/video.mp4 --props=public/demo-props/focusflow-pitch.json --codec=h264 --scale=0.5 --concurrency=2
+      video: out/video.mp4
+```
+
+- **This checks the final render step only.** An AI agent drives the rest of OpenMontage, so no single command runs all of it. The script, voices and images also come out different every time, which does not suit a before/after check.
+- The recipe renders a demo that comes with OpenMontage. **For your own video,** change `--props` to your saved JSON file. It needs a `cuts` list that isn't empty, and the media files it names must be in the repository.
+- It needs Node 22.23.4, 24.22.1 or 26.12.1, or newer within those versions. GitHub's machine has 24.24.0.
+
+</details>
+
+<details>
+<summary><b>Manim</b></summary>
+
+```yaml
+name: Video diff
+on: pull_request
+permissions: {}
+jobs:
+  video:
+    permissions:
+      contents: write # saves the pictures on a branch of their own
+      pull-requests: write # leaves the comment
+    uses: kc975/video-diff/.github/workflows/check.yml@main
+    with:
+      setup: |
+        sudo apt-get update
+        sudo apt-get install -y build-essential python3-dev libcairo2-dev libpango1.0-dev
+        python3 -m venv .venv
+        .venv/bin/pip install manim==0.22.1
+      render: .venv/bin/manim -ql --progress_bar none scenes/demo.py Demo
+      video: media/videos/demo/480p15/Demo.mp4
+```
+
+- **This is the least tested recipe.** The `render` line worked on a Mac where Manim was installed another way. The `setup` lines have never been run.
+- **The system libraries are required.** Two parts of Manim have no ready-made Linux version, so `pip` has to build them. The list comes from [Manim's own instructions](https://docs.manim.community/en/stable/installation/uv.html).
+- **Change three things together:** the script, the scene and the video path, which is `media/videos/<script name>/480p15/<scene name>.mp4`.
+- `480p15` comes from `-ql`. Another quality uses another folder, such as `1080p60`.
+- Scenes with `Tex` or `MathTex` also need LaTeX, which is a large extra install.
+
+</details>
+
+**Another tool?** Any command that saves a video works. Start from one of the recipes and change these lines:
 
 | Line | What to put there |
 |---|---|
-| `setup` | What to install first. Leave the line out if there is nothing |
 | `render` | The command that makes your video |
 | `video` | Where that command saves it |
+| `setup` | What to install first. Leave the line out if there is nothing. ffmpeg is already there |
 | `folder` | Only if the commands belong in a folder of your project |
-| `minutes` | Only if one render takes longer than 15 minutes, setup included |
+| `minutes` | Only if one render takes longer than 15 minutes, setup included. The whole check stops after 60 |
 
-| Tool | `render` line |
-|---|---|
-| Remotion | `npx remotion render MyVideo out/video.mp4` |
-| HyperFrames | `npx hyperframes render my-video -o out/video.mp4` **(TODO: check these flags with the current version, on GitHub's machines)** |
-| OpenMontage | **(TODO: find the command. It renders with Remotion, and needs a composition name and a `--props` file)** |
+`setup` and `render` run separately, so something like `source .venv/bin/activate` in `setup` is forgotten by the time `render` starts.
 
 - **Cost:** two renders for each pull request. That is free in a public project, and uses your GitHub minutes in a private one. To run it less often, add `paths:` under `pull_request:`.
-- **Safety:** the job that runs your code can only read. A second job, which runs no project code, saves the pictures and leaves the comment. That one needs the write access.
-- **Pictures** go on a separate branch called `video-diff-pictures`, because a comment can't show a workflow's files.
+- **Safety:** the job that runs your code can only read. A second job, which runs no project code, saves the pictures and leaves the comment. Only that one can write.
+- **Keep `on: pull_request`.** The check refuses `pull_request_target`, which can give strangers' code write access. Don't put `${{ github.event... }}` text, such as a pull request's title, in `setup` or `render` either: it would run as a command.
+- **Safer still:** replace `@main` with a full commit, so the check only changes when you decide.
 - **Forks and Dependabot** get no comment. Read the job summary instead.
-- **Safer still:** replace `@main` with a commit, so the check only changes when you decide.
+- **Pictures** go on a separate branch called `video-diff-pictures`, because a comment can't show a workflow's files.
+- **A pass is not a promise about strangers' code.** The check shares a machine with the code it renders, so read the pull request too.
 
 ## Honest limits
 
