@@ -8,7 +8,7 @@ from typing import NamedTuple, Optional
 from .compare import other_length, size_of
 from .decode import BLOCKS, COLOUR, GRAY, THUMB_SIZE, THUMBS, play, temporary_folder
 from .scene_align import Moment as SceneMoment
-from .tools import LOCAL_AND_PIPE, LOCAL_ONLY, NUMBER, helpers, run
+from .tools import LOCAL_AND_PIPE, LOCAL_ONLY, NUMBER, helpers, results, run
 from .words import clock, span
 
 MAX_PICTURES = 5
@@ -169,7 +169,7 @@ def grab_both(old, new, places, *sizes):
     """
     with helpers(READ_AT_ONCE) as pool:
         waiting = {place: [pool.submit(grab, video, at, *sizes) for video, at in zip((old, new), place)] for place in places}
-        return {place: [job.result() for job in jobs] for place, jobs in waiting.items()}
+        return {place: results(jobs) for place, jobs in waiting.items()}
 
 
 def changed_box(before, after, width, height):
@@ -294,9 +294,8 @@ def biggest_changes(old, new, frames=None):
                 yield (path, "null", 0) if copy else (video["path"], graph, video["seconds"])
 
         gray, colour = list(small("gray", GRAY)), list(small("colour", COLOUR))
-        brightness, colours = pool.submit(clear_changes, *gray), pool.submit(colour_changes, *colour)
-        changed = brightness.result()
-        for at, share in colours.result().items():  # a colour counts for less, because saving a video again blurs it more
+        changed, colours = results([pool.submit(clear_changes, *gray), pool.submit(colour_changes, *colour)])
+        for at, share in colours.items():  # a colour counts for less, because saving a video again blurs it more
             changed[at] = max(changed.get(at, 0), share * CHANGED_SHARE / COLOUR_SHARE)
         ranking = sorted((at for at in changed if changed[at] >= CHANGED_SHARE), key=lambda at: (-changed[at], at))
         if not ranking:  # nothing stands out, so look for a soft change over a large area
@@ -304,7 +303,7 @@ def biggest_changes(old, new, frames=None):
             ranking = sorted((at for at in changed if changed[at] >= SOFT_SHARE), key=lambda at: (-changed[at], at))
         if not ranking:
             return []
-        moving = list(pool.map(movement, gray))
+        moving = results([pool.submit(movement, video) for video in gray])
 
         def moves(at):
             return max(video.get(t, 0) for video in moving for t in (at, at + 0.5)) >= CHANGED_SHARE

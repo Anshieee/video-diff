@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import List, NamedTuple, Optional, Tuple
 
 from . import tools
-from .tools import LOCAL_ONLY, CannotCheck, helpers
+from .tools import LOCAL_ONLY, CannotCheck, helpers, results
 from .words import clock, plural
 
 MAX_SECONDS = 1200     # only this much of each video is read
@@ -186,8 +186,8 @@ class _Video:
 
     def __init__(self, path):
         self.path = str(path)
-        result = _run(["ffprobe", "-v", "error", *LOCAL_ONLY, "-select_streams", "V:0", "-show_entries",
-                       "stream=width,height,avg_frame_rate,sample_aspect_ratio,duration:stream_side_data=rotation:format=duration",
+        # Ask for everything. The name for only the rotation is too new for ffmpeg 4.4, which Ubuntu 22.04 has.
+        result = _run(["ffprobe", "-v", "error", *LOCAL_ONLY, "-select_streams", "V:0", "-show_streams", "-show_format",
                        "-of", "json", self.path])
         try:
             report = json.loads(result.stdout)
@@ -601,7 +601,7 @@ class _Search:
     @staticmethod
     def both(work, items):
         with helpers(2) as pool:
-            return list(pool.map(work, items))
+            return results([pool.submit(work, item) for item in items])
 
     def run(self):
         self.ends = [0, 0]  # how far each video has been covered

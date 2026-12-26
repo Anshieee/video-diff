@@ -1,6 +1,5 @@
 """The video-diff command."""
 import argparse
-import concurrent.futures
 import contextlib
 import errno
 import filecmp
@@ -19,7 +18,7 @@ from . import __version__, pictures, report
 from .compare import before_is_a_guess, could_be_another_scene, could_not_check, could_not_line_up, judge, looks_different, other_length, scenes_compared
 from .measure import NoFile, look_at, measure
 from .scene_align import MAX_SECONDS, CannotAlign, align_videos, match_videos
-from .tools import BadFile, CannotCheck, Stopped, find_tools, helpers, say, stop_cleanly
+from .tools import BadFile, CannotCheck, Stopped, find_tools, helpers, results, say, stop_cleanly
 from .words import printable
 
 OUT = "video-diff-out"
@@ -185,16 +184,9 @@ def for_old(step, path, optional):
 
 
 def together(*jobs, hurry=True):
-    """Do these (function, words...) at the same time, and return their results in this order.
-
-    `hurry` stops the others as soon as one fails. Without it, the first one in the list that fails is the one you hear about.
-    """
+    """Do these (function, words...) at the same time, and return their results in this order. See results() for `hurry`."""
     with helpers(len(jobs)) as pool:
-        waiting = [pool.submit(*job) for job in jobs]
-        if hurry:
-            for job in concurrent.futures.wait(waiting, return_when=concurrent.futures.FIRST_EXCEPTION).done:
-                job.result()
-        return [job.result() for job in waiting]
+        return results([pool.submit(*job) for job in jobs], hurry)
 
 
 def measure_both(args):

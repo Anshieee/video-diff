@@ -9,10 +9,11 @@ import signal
 import subprocess
 import sys
 import threading
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ALL_COMPLETED, FIRST_EXCEPTION, ThreadPoolExecutor, wait
 
 TIMEOUT_SECONDS = 600
 LONGEST_TIMEOUT = 4 * 3600  # a damaged file can claim to last for years
+LOOK_UP_EVERY = 0.5  # seconds, see results()
 INSTALL_FFMPEG = {
     "darwin": "On a Mac with Homebrew: brew install ffmpeg",
     "win32": "On Windows: winget install Gyan.FFmpeg",
@@ -87,7 +88,7 @@ def run(command, text=True, folder=None, seconds=0):
         # The main thread is the one that gets interrupted. That must not happen between starting an ffmpeg and writing
         # down that it runs, or nobody would stop it. So another thread starts it, and this one only waits.
         with helpers(1) as pool:
-            return pool.submit(_run, command, text, folder, seconds).result()
+            return results([pool.submit(_run, command, text, folder, seconds)])[0]
     return _run(command, text, folder, seconds)
 
 
@@ -132,6 +133,23 @@ def helpers(count):
     finally:
         pool.shutdown()
         _stopping.clear()
+
+
+def results(jobs, hurry=True):
+    """Wait for these jobs from helpers(), and return their results in this order. Always use this, never job.result().
+
+    Only the main thread can act on Ctrl-C and the like. But if several signals come in at once, Linux can give them to
+    another thread, and nothing wakes the main one up. It would sleep until every ffmpeg is done. So it looks up now and then.
+
+    `hurry` stops as soon as one job fails. Without it, the first one in the list that fails is the one you hear about.
+    """
+    waiting = jobs
+    while waiting:
+        done, waiting = wait(waiting, LOOK_UP_EVERY, FIRST_EXCEPTION if hurry else ALL_COMPLETED)
+        if hurry:
+            for job in done:
+                job.result()
+    return [job.result() for job in jobs]
 
 
 @contextlib.contextmanager

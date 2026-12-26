@@ -8,6 +8,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -512,6 +513,19 @@ class StoppedHalfway(CommandCase):
             time.sleep(1)
         self.assertEqual(stopped.exception.number, signal.SIGTERM)
         self.assertEqual([signal.getsignal(number) for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)], before)
+
+    def test_a_signal_that_another_thread_gets(self):
+        """Linux does this when several come in at once. Then nothing wakes up the main thread, which has to act on it."""
+        def catch():
+            time.sleep(0.3)  # until the main thread is asleep
+            signal.pthread_kill(threading.get_ident(), signal.SIGTERM)
+            woken.append(tools._stopping.wait(10))
+
+        for hurry in (True, False):
+            woken = []
+            with self.subTest(hurry), self.assertRaises(tools.Stopped), tools.stop_cleanly(), tools.helpers(1) as pool:
+                tools.results([pool.submit(catch)], hurry)
+            self.assertEqual(woken, [True], "the main thread slept until the job was done")
 
     def test_a_reader_that_stops_early(self):
         for words, code in ((("old.mp4", "same.mp4"), 0), (("old.mp4", "broken.mp4", "--json"), 1), (("--help",), 0)):
