@@ -1,12 +1,14 @@
 """Tests of the measurements that came from shorts-qa. Its own repository tests them in more depth."""
+import re
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from video_diff import checker, measure, tools  # noqa: E402
+from video_diff import checker, decode, measure, pictures, tools  # noqa: E402
 from video_diff.compare import judge  # noqa: E402
 
 CUTS = "negate=enable='lt(mod(t,4),2)'"  # flips the colours every 2 seconds, like a hard cut
@@ -118,6 +120,91 @@ class Measurements(unittest.TestCase):
         for name, says in (("photo.png", "is a picture"), ("sound.m4a", "no video in it")):
             with self.assertRaisesRegex(tools.CannotCheck, says):
                 checker.check(self.work / name)
+
+
+class PlayedOnce(unittest.TestCase):
+    """Everything is read in one go to save time. That must never change an answer."""
+
+    @classmethod
+    def setUpClass(cls):
+        folder = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(folder.cleanup)
+        cls.work = Path(folder.name).resolve()
+        cls.good = cls.make("good.mp4", "null")
+
+    @classmethod
+    def make(cls, name, video, *words):
+        path = cls.work / name
+        ffmpeg("-f", "lavfi", "-i", "testsrc2=size=360x640:rate=30:duration=8", "-f", "lavfi", "-i", "sine=duration=8", "-vf", video,
+               "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac", *words, path)
+        return path
+
+    def test_black_parts_are_what_ffmpeg_itself_reports(self):
+        dark = "drawbox=color=black:t=fill:enable='between(t,{0},{1})',drawbox=x=30:y=50:w=60:h=40:color=white:t=fill:enable='between(t,{0},{1})'"
+        for name, look in (("middle", box("w=iw", "between(t,2,3.4)", "black")), ("ending", box("w=iw", "gt(t,6)", "black")),
+                           ("title", dark.format(2, 4)), ("both", f"{dark.format(2, 5)},{box('w=iw', 'between(t,3,4)', 'black')}"),
+                           ("blink", box("w=iw", "between(t,2,2.3)", "black")), ("all", box("w=iw", "1", "black"))):
+            with self.subTest(name):
+                video = self.make(f"{name}.mp4", look)
+                expected = []
+                for share in (0.998, 0.98):  # one ffmpeg run for each, which is slower but can't mix them up
+                    printed = subprocess.run(["ffmpeg", "-hide_banner", "-nostdin", "-i", video, "-map", "0:V:0", "-vf",
+                                              f"scale=270:-2,blackdetect=d=0.5:pic_th={share}:pix_th=0.10", "-f", "null", "-"],
+                                             capture_output=True, text=True).stderr
+                    expected.append([[float(a), float(b)] for a, b in re.findall(r"black_start:(\S+) black_end:(\S+)", printed)])
+                self.assertEqual(checker.check(video)["black_parts"], expected)
+
+    def test_small_copies_give_the_same_moments_as_the_videos(self):
+        looks = {"clear": "drawbox=x=40:y=400:w=90:h=60:color=white:t=fill:enable='between(t,3,5)'",
+                 "soft": "eq=brightness=0.06:enable='between(t,2,4)'", "none": "null"}
+        old = measure.measure(self.good)
+        without = {**old, "copies": {}}
+        for name, look in looks.items():
+            with self.subTest(name):
+                new = measure.measure(self.make(f"{name}.mp4", look, "-crf", "26"))
+                self.assertEqual(sorted(new["copies"]), ["blocks", "gray", "thumbs"])
+                moments = pictures.biggest_changes(old, new)
+                self.assertEqual(moments, pictures.biggest_changes(without, {**new, "copies": {}}))
+                self.assertEqual(bool(moments), name != "none")
+                self.assertEqual(pictures.most_different(old, new, 2), pictures.most_different(without, {**new, "copies": {}}, 2))
+
+    def test_videos_that_store_colours_differently_are_matched_first(self):
+        ways = {"full": ("-vf", "scale=out_range=pc,format=yuvj420p"), "tagged": ("-colorspace", "bt709", "-color_range", "tv"),
+                "finer": ("-pix_fmt", "yuv444p")}
+        old = measure.measure(self.good)
+        for name, words in ways.items():
+            with self.subTest(name):
+                path = self.work / f"stored-{name}.mp4"
+                ffmpeg("-i", self.good, *words, "-c:v", "libx264", "-preset", "ultrafast", "-crf", "18", "-c:a", "copy", path)
+                new = measure.measure(path)
+                self.assertNotEqual(old["colours"], new["colours"])
+                found = pictures.biggest_changes(old, new)
+                self.assertEqual(found, pictures.biggest_changes({**old, "copies": {}}, {**new, "copies": {}}))
+                if name == "full":  # its small copy has other numbers for the same colours, which is not a change
+                    self.assertEqual(found, [])
+
+    def test_a_long_video_keeps_no_large_copies(self):
+        self.assertEqual(len(decode.copy_jobs(decode.COPY_UP_TO + 1)), 1)
+
+    def test_the_whole_video_is_played_only_once(self):
+        with mock.patch.object(decode, "run", wraps=decode.run) as played, mock.patch.object(checker, "run", wraps=checker.run) as others:
+            checker.check(self.good)
+        self.assertEqual(played.call_count, 1)
+        self.assertEqual([call.args[0][0] for call in others.call_args_list if "-af" not in call.args[0]], ["ffprobe"])
+
+    def test_a_healthy_file_without_an_index_is_not_called_damaged(self):
+        stream = self.work / "good.ts"  # jumping to a place near its end can fail, though every picture is there
+        ffmpeg("-i", self.good, "-c", "copy", stream)
+        self.assertEqual(measure.measure(stream)["problems"], {})
+
+    def test_an_error_stops_the_other_runs(self):
+        with self.assertRaisesRegex(tools.CannotCheck, "on purpose"), tools.helpers(2) as pool:
+            slow = pool.submit(tools.run, ["ffmpeg", "-v", "error", "-re", "-f", "lavfi", "-i", "color=d=60", "-f", "null", "-"])
+            while not tools._running:
+                pass
+            raise tools.CannotCheck("on purpose")
+        self.assertNotEqual(slow.result(timeout=0).returncode, 0)
+        self.assertEqual(tools.run(["ffmpeg", "-version"]).returncode, 0, "the next video must work again")
 
 
 if __name__ == "__main__":

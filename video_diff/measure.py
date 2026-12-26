@@ -1,40 +1,28 @@
 """Measure one video and say what a viewer would notice."""
 import re
-from concurrent.futures import ThreadPoolExecutor
+import stat
 
 from . import checker
-from .tools import LOCAL_AND_PIPE, LOCAL_ONLY, NUMBER, CannotCheck, run
+from .tools import LOCAL_AND_PIPE, NUMBER, CannotCheck, run
 
-BLACK_MIN = 0.5      # a black stretch at least this long counts
 EDGE_BLACK = 1.0     # black this short at the very start or end is just a fade
 NEARLY_STILL = 0.66  # a part was already still if at least this share of it was
 STILL_STEP = 0.1     # out of 255, per half second: slower than this and the checker would call 4 seconds frozen too
 DARK_EDGES = "there are large dark areas at the edges of the picture"  # what a design with a dark background gets
 
 
-def find_black(video, seconds):
+def find_black(parts, seconds):
     """Return two lists of [start, end]: where the picture is black, and where it is almost black.
 
     "Almost" means something small still shows, such as captions over a picture that did not load, or a title card
     that is meant to look like that.
     """
-    def scan(share):  # one run each: how ffmpeg labels two detectors in one run differs between its versions
-        result = run(["ffmpeg", "-hide_banner", "-nostats", "-nostdin", *LOCAL_ONLY,
-                      "-i", str(video), "-map", "0:V:0", "-vf",
-                      f"setpts=PTS-STARTPTS,scale=270:-2,blackdetect=d={BLACK_MIN}:pic_th={share}:pix_th=0.10",
-                      "-f", "null", "-"], seconds=seconds)
-        if result.returncode != 0:
-            raise CannotCheck("ffmpeg could not scan the picture.")
-        found = []
-        for start, end in re.findall(r"black_start:([\d.]+) black_end:([\d.]+)", result.stderr):
-            start, end = float(start), float(end)
-            fade = (start < 0.1 or end > seconds - 0.1) and end - start < EDGE_BLACK
-            if not fade:
-                found.append([round(start, 2), round(min(end, seconds), 2)])
-        return found
+    def tidy(stretches):
+        # Black that is short and at the very start or end is just a fade.
+        return [[round(start, 2), round(min(end, seconds), 2)] for start, end in stretches
+                if not ((start < 0.1 or end > seconds - 0.1) and end - start < EDGE_BLACK)]
 
-    with ThreadPoolExecutor(2) as pool:
-        black, most = pool.map(scan, (0.998, 0.98))
+    black, most = map(tidy, parts)
     return black, [s for s in most if not covered(s, black)]
 
 
@@ -125,11 +113,37 @@ def problems_in(checks, seconds, black, almost=()):
     return found
 
 
+class NoFile(CannotCheck):
+    """There is no file with this name."""
+
+
+def find_file(path):
+    """Stop with the real reason if there is no readable file here."""
+    try:
+        kind = path.stat().st_mode
+        if stat.S_ISDIR(kind):
+            raise CannotCheck(f"expected a video file, got a directory named '{path.name}'.")
+        if not stat.S_ISREG(kind):  # such as a pipe, which can't be read twice
+            raise CannotCheck(f"'{path.name}' is not a normal file. Save the video as a file first.")
+        path.open("rb").close()
+    except (FileNotFoundError, NotADirectoryError):
+        raise NoFile(f"no file found named '{path.name}'.")
+    except PermissionError:
+        raise CannotCheck(f"no permission to read '{path.name}'. The video itself may be fine, so check who may open it.")
+    except OSError as problem:
+        raise CannotCheck(f"'{path.name}' cannot be opened ({problem.strerror}).")
+
+
+def look_at(path):
+    """Stop with a clear reason if this can't be measured. It only takes a moment, so do it before anything slow."""
+    find_file(path)
+    checker.details(path)
+
+
 def measure(path):
     """Return everything known about one video. `path` is a full path."""
-    if not path.is_file():
-        raise CannotCheck(f"no file found named '{path.name}'.")
+    find_file(path)
     found = checker.check(path)
-    black, almost = find_black(path, found["seconds"])
+    black, almost = find_black(found["black_parts"], found["seconds"])
     return {**found, "path": path, "black": black,
             "problems": problems_in(found["checks"], found["seconds"], black, almost)}

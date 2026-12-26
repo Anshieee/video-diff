@@ -3,15 +3,19 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 import video_diff  # noqa: E402
+from video_diff import cli, measure  # noqa: E402
 
 CLIP = ["-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac"]
 
@@ -186,6 +190,150 @@ class CouldNotCheck(CommandCase):
 
     def test_results_folder_that_cannot_be_used(self):
         self.refused("old.mp4", "same.mp4", "--out", "old.mp4", says="results folder cannot be used")
+
+    def test_the_real_reason_is_given(self):
+        (self.work / "folder.mp4").mkdir(exist_ok=True)
+        for words, side in ((("old.mp4", "folder.mp4"), "new"), (("folder.mp4", "old.mp4"), "old")):
+            done = self.command(*words, code=2)
+            self.assertIn(f"the {side} video: expected a video file, got a directory named 'folder.mp4'.", done.stderr)
+            self.assertNotIn("render fail", done.stderr)
+        self.refused("old.mp4", "old.mp4/clip.mp4", says="no file found named 'clip.mp4'")
+        self.assertIn("could not be read", self.command("folder.mp4", "old.mp4", "--old-optional").stdout)
+
+    @unittest.skipIf(sys.platform == "win32" or not os.geteuid(), "needs a user who can be locked out")
+    def test_no_permission_is_not_called_damage(self):
+        locked, shut = self.work / "locked.mp4", self.work / "shut"
+        shutil.copy(self.work / "old.mp4", locked)
+        shut.mkdir()
+        shutil.copy(locked, shut / "inside.mp4")
+        locked.chmod(0), shut.chmod(0)
+        self.addCleanup(shut.chmod, 0o700)
+        for words in (("old.mp4", "locked.mp4"), ("locked.mp4", "old.mp4"), ("old.mp4", "shut/inside.mp4")):
+            done = self.command(*words, code=2)
+            self.assertIn("no permission to read", done.stderr)
+            self.assertNotRegex(done.stderr, "damaged|no file found|itself hit an error")
+
+    @unittest.skipIf(sys.platform == "win32" or not os.geteuid(), "needs a user who can be locked out")
+    def test_nothing_is_measured_when_the_results_cannot_be_saved(self):
+        shut = self.work / "read-only"
+        shut.mkdir(mode=0o500)
+        with mock.patch.object(cli, "measure") as measured, mock.patch("sys.stderr"):
+            self.assertEqual(cli.main([str(self.work / "old.mp4"), str(self.work / "moved.mp4"), "--out", str(shut)]), 2)
+        measured.assert_not_called()
+        self.refused("old.mp4", "moved.mp4", "--out", "read-only", says="results folder cannot be used (Permission denied)")
+
+    def test_nothing_is_measured_when_a_file_is_no_good(self):
+        good, junk, folder = self.work / "old.mp4", self.work / "junk.mp4", self.work / "a-folder"
+        junk.write_bytes(b"not a video")
+        folder.mkdir(exist_ok=True)
+        for bad in (junk, folder, self.work / "nowhere.mp4"):
+            for words in ((bad, good), (good, bad)):
+                with self.subTest(words), mock.patch.object(cli, "measure") as measured, mock.patch("sys.stderr"):
+                    self.assertEqual(cli.main([*map(str, words), "--out", str(self.out)]), 2)
+                    measured.assert_not_called()
+
+
+class SoundAndPicture(CommandCase):
+    """A problem you can only hear must not hide a changed picture, and getting sound back is not a problem."""
+
+    def make(self, name, source, *words):
+        path = self.work / name
+        if not path.exists():
+            ffmpeg("-i", self.work / source, *words, path)
+        return name
+
+    def read(self, *words, code=0):
+        return json.loads(self.command(*words, "--json", code=code).stdout)
+
+    def test_changed_picture_is_shown_next_to_a_sound_problem(self):
+        mute = self.make("moved-mute.mp4", "moved.mp4", "-an", "-c", "copy")
+        quiet = self.make("moved-quiet.mp4", "moved.mp4", "-c:v", "copy", "-af", "volume=-15dB", "-c:a", "aac")
+        gap = self.make("moved-gap.mp4", "moved.mp4", "-c:v", "copy", "-af", "volume=0:enable='between(t,1,3)'", "-c:a", "aac")
+        for new, status, problem, code in ((mute, "fail", "no_audio", 1), (quiet, "warn", "quiet", 0), (gap, "warn", "silence", 0)):
+            with self.subTest(new):
+                data = self.read("old.mp4", new, "--comment", "--page", code=code)
+                self.assertEqual((data["status"], [p["id"] for p in data["new_problems"]]), (status, [problem]))
+                self.assertEqual(data["pictures"], ["before-after-1.jpg"])
+                self.assertTrue(3 <= data["moments"][0]["at"] <= 5, data["moments"])
+                self.assertTrue(data["verdict"].endswith("The picture changed too, so check the picture."), data["verdict"])
+                self.assertIn("![Before and after", (self.out / "comment.md").read_text(encoding="utf-8"))
+                self.assertIn("The picture looks different here.", (self.out / "before-after.html").read_text(encoding="utf-8"))
+        self.assertIn("The picture changed too, so look at 0:0", self.command("old.mp4", mute, "--no-pictures", code=1).stdout)
+
+    def test_same_picture_stays_out_of_it(self):
+        data = self.read("old.mp4", self.make("old-mute.mp4", "old.mp4", "-an", "-c", "copy"), code=1)
+        self.assertEqual((data["moments"], data["pictures"]), ([], []))
+        self.assertNotIn("picture", data["verdict"])
+
+    def test_pauses_in_restored_sound_are_not_new(self):
+        mute = self.make("old-mute.mp4", "old.mp4", "-an", "-c", "copy")
+        silent = self.make("old-silent.mp4", "old.mp4", "-c:v", "copy", "-af", "volume=0", "-c:a", "aac")
+        pause = self.make("pause.mp4", "old.mp4", "-c:v", "copy", "-af", "volume=0:enable='between(t,1,3)'", "-c:a", "aac")
+        faint = self.make("faint.mp4", "old.mp4", "-c:v", "copy", "-af", "volume=-15dB", "-c:a", "aac")
+        for old, new in ((mute, pause), (silent, pause), (mute, faint)):
+            with self.subTest((old, new)):
+                data = self.read(old, new)
+                self.assertEqual((data["status"], data["new_problems"]), ("ok", []))
+                self.assertEqual([p["id"] for p in data["fixed_problems"]], ["no_audio"])
+                self.assertNotIn("Worth a look", data["verdict"])
+        # A pause that was not there before is still pointed out, and so is new sound that is far too loud.
+        self.assertEqual([p["id"] for p in self.read("old.mp4", pause)["new_problems"]], ["silence"])
+        loud = self.make("loud.mp4", "old.mp4", "-c:v", "copy", "-af", "volume=40", "-c:a", "aac")
+        self.assertEqual([p["id"] for p in self.read(mute, loud)["new_problems"]], ["clipping"])
+
+
+@unittest.skipIf(sys.platform == "win32", "Windows has other signals and pipes")
+class StoppedHalfway(CommandCase):
+    def begin(self, *words, env=None, **more):
+        return subprocess.Popen([sys.executable, "-m", "video_diff", *words], cwd=self.work, stderr=subprocess.PIPE, text=True,
+                                env={**os.environ, "PYTHONPATH": str(REPO), **(env or {})}, **more)
+
+    def test_ctrl_c_stops_everything_quietly(self):
+        # This ffmpeg never finishes. It writes down its process number, to see whether it is stopped too.
+        tools, temp = self.work / "bin", self.work / "temp"
+        tools.mkdir(), temp.mkdir()
+        (tools / "ffmpeg").write_text(f'#!/bin/sh\necho $$ >> "{self.work}/started"\nexec sleep 60\n')
+        (tools / "ffmpeg").chmod(0o755)
+        (tools / "ffprobe").symlink_to(shutil.which("ffprobe"))
+        for videos in (("old.mp4", "moved.mp4"), ("old.mp4", "same.mp4"), ("--new", "old.mp4")):
+            with self.subTest(videos):
+                started = self.work / "started"
+                started.write_text("")
+                process = self.begin(*videos, stdout=subprocess.PIPE, start_new_session=True,
+                                     env={"PATH": f"{tools}{os.pathsep}{os.environ['PATH']}", "TMPDIR": str(temp)})
+                wanted = 4 if videos == ("old.mp4", "moved.mp4") else 2  # one for the picture and one for the sound
+                for _ in range(300):
+                    if len(started.read_text().split()) == wanted:
+                        break
+                    time.sleep(0.1)
+                process.send_signal(signal.SIGINT)  # only to Python, so it has to stop the others itself
+                output, errors = process.communicate(timeout=20)
+                self.assertEqual((process.returncode, output), (130, ""), errors)
+                self.assertEqual(errors, "Stopped before it was finished, so there is no result.\n")
+                self.assertEqual(len(started.read_text().split()), wanted)
+                for number in map(int, started.read_text().split()):
+                    with self.assertRaises(ProcessLookupError):
+                        os.kill(number, 0)
+                self.assertEqual(list(temp.iterdir()), [], "temporary files were left behind")
+
+    def test_a_reader_that_stops_early(self):
+        for words, code in ((("old.mp4", "same.mp4"), 0), (("old.mp4", "broken.mp4", "--json"), 1), (("--help",), 0)):
+            for buffering in ("", "1"):  # with and without Python saving up what it prints
+                with self.subTest((words, buffering)):
+                    reader, writer = os.pipe()
+                    os.close(reader)
+                    process = self.begin(*words, stdout=writer, env={"PYTHONUNBUFFERED": buffering})
+                    os.close(writer)
+                    self.assertEqual((process.communicate()[1], process.returncode), ("", code))
+
+
+class PlayedOnce(CommandCase):
+    def test_exact_copies_are_measured_once(self):
+        with mock.patch.object(cli, "measure", wraps=measure.measure) as measured, mock.patch("sys.stdout"):
+            self.assertEqual(cli.main([str(self.work / "old.mp4"), str(self.work / "same.mp4"), "--out", str(self.out)]), 0)
+        self.assertEqual(measured.call_count, 1)
+        data = json.loads((self.out / "video-diff.json").read_text(encoding="utf-8"))
+        self.assertEqual((data["old"]["file"], data["new"]["file"]), ("old.mp4", "same.mp4"))
 
 
 if __name__ == "__main__":

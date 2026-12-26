@@ -83,6 +83,7 @@ video-diff old.mp4 out/video.mp4 --page
 | 0 | No new failure. New warnings are shown, but do not fail |
 | 1 | Something new is broken |
 | 2 | Could not check, for example because a file is missing |
+| 130 | You stopped it with Ctrl-C |
 
 ### What it looks for
 
@@ -97,7 +98,7 @@ video-diff old.mp4 out/video.mp4 --page
 | | Scenes that went almost black |
 | | Sound that is very quiet, or loud enough to distort |
 
-If none of that happened but the picture changed, it says so and shows you the biggest changes, because a person can spot things this can't.
+If the picture changed and nothing it can see explains why, it says so and shows you the biggest changes, because a person can spot things this can't. It does that next to a sound problem too.
 
 ## With a coding agent
 

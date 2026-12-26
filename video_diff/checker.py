@@ -8,15 +8,16 @@ import json
 import math
 import re
 import sys
-import tempfile
 from collections import Counter
-from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
 
-from .tools import LOCAL_ONLY, CannotCheck, run
+from .decode import FROM_ZERO, black_job, black_parts, copy_jobs, play
+from .tools import LOCAL_ONLY, CannotCheck, run, say
 
 # All limits here are starting points that worked on real videos, not rules from any platform.
 MAX_SILENCE = 0.8       # seconds of silence worth mentioning
 MAX_STATIC = 4.0        # seconds without any movement worth mentioning
+BLACK_MIN = 0.5         # seconds of black that measure.py wants to know about
 MAX_BLACK = 1.0         # still stretches inside black this long are not reported as frozen too
 SAMPLE = (270, 480)     # every video is squeezed into this size to look for bars, whatever its shape
 TINY = (18, 32)         # and into this size to look for strips and flickering blocks
@@ -195,23 +196,23 @@ def displayed_size(stream):
 
 
 def scan_picture(video, stream, seconds):
-    """Watch the whole picture once. Return frozen stretches, when the last picture starts, where a cut-off file
-    stops (or None), black stretches, and tiny grey copies of every picture with their times."""
-    filters = (f"{rotation(stream)[1]}setpts=PTS-STARTPTS,scale={SAMPLE[0]}:{SAMPLE[1]},format=yuv420p,"
-               f"freezedetect=n={FREEZE_NOISE}:d={MAX_STATIC},signalstats,metadata=print:file=-,"
-               # Renumber the tiny copies, so ffmpeg writes one for each picture. It may repeat the last one.
-               f"scale={TINY[0]}:{TINY[1]},format=gray,settb=1/25,setpts=N,fps=25")
-    try:
-        with tempfile.TemporaryDirectory() as folder:
-            result = run(["ffmpeg", "-v", "error", "-nostdin", *LOCAL_ONLY, "-t", f"{seconds:.3f}",
-                          "-i", str(video), "-map", f"0:{stream['index']}", "-vf", filters,
-                          "-r", "25", "-f", "rawvideo", "small.raw"], folder=folder, seconds=seconds)
-            small = Path(folder, "small.raw")
-            raw = small.read_bytes() if small.is_file() else b""
-    except OSError as error:
-        raise CannotCheck(f"temporary files cannot be saved ({error.strerror}).")
+    """Watch the whole picture once, and measure everything that needs every picture at the same time.
+
+    Return frozen stretches, when the last picture starts, where a cut-off file stops (or None), black stretches, tiny
+    grey copies of every picture with their times, sample frames to look for bars, and a dictionary with the rest.
+    """
+    index, start = f"0:{stream['index']}", f"trim=duration={seconds:.3f},{rotation(stream)[1]}{FROM_ZERO}"
+    every = (f"{start},scale={SAMPLE[0]}:{SAMPLE[1]},format=yuv420p,"
+             f"freezedetect=n={FREEZE_NOISE}:d={MAX_STATIC},signalstats,metadata=print:file=levels.txt,"
+             # Renumber the tiny copies, so ffmpeg writes one for each picture. It may repeat the last one.
+             f"scale={TINY[0]}:{TINY[1]},format=gray,settb=1/25,setpts=N,fps=25")
+    rate = max(8 / seconds, min(2, 40 / seconds))  # two a second, but never under 8 or over 40
+    some = f"{start},fps={rate:.4f},scale={SAMPLE[0]}:{SAMPLE[1]},format=rgb24"
+    result, files = play(video, [(index, every, ("-r", "25", "-f", "rawvideo", "small")),
+                                 (index, some, ("-f", "rawvideo", "samples")),
+                                 black_job(BLACK_MIN), *copy_jobs(seconds)], seconds)
     times, brightest, frozen, at, gap = [], [], [], None, 0
-    for line in result.stdout.splitlines():
+    for line in files.get("levels.txt", b"").decode().splitlines():
         if line.startswith("frame:"):
             before, at = at, float(line.rsplit("pts_time:", 1)[1])
             gap = at - before if before is not None else 0  # time between the last two pictures
@@ -225,16 +226,24 @@ def scan_picture(video, stream, seconds):
             frozen.append([float(value), seconds])  # stays open if it lasts to the end
         elif name == "freeze_end" and frozen:
             frozen[-1][1] = float(value)
-    if result.returncode != 0 or at is None:
+    samples = pieces(files.get("samples", b""), SAMPLE[0] * SAMPLE[1] * 3)
+    if result.returncode != 0 or at is None or not samples:
         raise CannotCheck("ffmpeg could not scan the picture. The file may be damaged.")
     # A held last frame can also end early, so only call it cut off if ffmpeg reported damage too.
-    stops = round(at, 2) if result.stderr.strip() and seconds - at > MISSING_END + gap else None
-    size = TINY[0] * TINY[1]
-    copies = [raw[start:start + size] for start in range(0, len(raw), size)][:len(times)]
-    if len(raw) < size * len(times):  # some are missing, so they can't be matched to the pictures
+    damaged = bool(result.stderr.strip())
+    stops = round(at, 2) if damaged and seconds - at > MISSING_END + gap else None
+    copies = pieces(files.get("small", b""), TINY[0] * TINY[1])[:len(times)]
+    if len(copies) < len(times):  # some are missing, so they can't be matched to the pictures
         copies = []
     black = gaps(black_stretches(brightest, times, seconds), seconds)
-    return gaps(frozen, seconds), at, stops, black, (copies, times)
+    rest = {"damaged": damaged, "black": [black_parts(files[name], BLACK_MIN) for name in ("black.txt", "almost.txt")],
+            "copies": {name: files[name] for name in ("gray", "blocks", "thumbs") if files.get(name)}}
+    return gaps(frozen, seconds), at, stops, black, (copies, times), samples, rest
+
+
+def pieces(data, size):
+    """Cut raw pictures that were saved one after the other into a list. A half one at the end is left out."""
+    return [data[at:at + size] for at in range(0, len(data) - size + 1, size)]
 
 
 def black_stretches(brightest, times, seconds):
@@ -436,21 +445,6 @@ def describe(pairs):
             + (f" and {more} more" if more > 0 else ""))
 
 
-def sample_frames(video, stream, seconds):
-    """Return small copies of frames spread evenly across the video, as raw RGB bytes."""
-    rate = max(8 / seconds, min(2, 40 / seconds))  # two a second, but never under 8 or over 40
-    width, height = SAMPLE
-    result = run(["ffmpeg", "-v", "error", "-nostdin", *LOCAL_ONLY, "-t", f"{seconds:.3f}",
-                  "-i", str(video), "-map", f"0:{stream['index']}",
-                  "-vf", f"{rotation(stream)[1]}setpts=PTS-STARTPTS,fps={rate:.4f},scale={width}:{height},format=rgb24",
-                  "-f", "rawvideo", "-"], text=False, seconds=seconds)
-    size = width * height * 3
-    frames = [result.stdout[at:at + size] for at in range(0, len(result.stdout) - size + 1, size)]
-    if result.returncode != 0 or not frames:
-        raise CannotCheck("ffmpeg could not scan the picture. The file may be damaged.")
-    return frames
-
-
 def brighter_than(frame, level):
     """Return one byte per pixel: 1 where any colour is brighter than `level`, else 0."""
     table = bytes(int(value > level) for value in range(256))
@@ -460,8 +454,10 @@ def brighter_than(frame, level):
     return mask.to_bytes(len(frame) // 3, "big")
 
 
-def find_bars(frames, sideways):
+def find_bars(masks, sideways):
     """Look for a dark strip on two opposite sides. Return None, or what was found.
+
+    `masks` has, for each frame, where it is brighter than black and where it is clearly brighter.
 
     A real bar is flat black, holds still, and ends in a sharp straight edge that runs the
     whole way across. Dark scenes fade out, and text or objects on black don't reach the sides.
@@ -475,11 +471,10 @@ def find_bars(frames, sideways):
         return [mask[y * width:(y + 1) * width] for y in range(height)]
 
     looks = []  # for each frame: thickness of both dark strips, and the bright pixels
-    for frame in frames:
-        lit = [i for i, line in enumerate(lines(brighter_than(frame, BLACK_LEVEL)))
-               if sum(line) > length * SPECKS]
+    for some, bright in masks:
+        lit = [i for i, line in enumerate(lines(some)) if line.count(1) > length * SPECKS]
         if lit:  # a fully black frame says nothing about bars
-            looks.append((lit[0], size - 1 - lit[-1], lines(brighter_than(frame, BRIGHT_LEVEL))))
+            looks.append((lit[0], size - 1 - lit[-1], lines(bright)))
     if not looks:
         return None
     thinnest = size * MIN_BAR
@@ -514,9 +509,10 @@ def find_bars(frames, sideways):
 
 
 def bars_result(frames):
-    if not any(any(brighter_than(frame, BLACK_LEVEL)) for frame in frames):
+    masks = [(brighter_than(frame, BLACK_LEVEL), brighter_than(frame, BRIGHT_LEVEL)) for frame in frames]
+    if not any(1 in some for some, _ in masks):
         return "FAIL", "the picture is black all the way through", {"share_of_frames": 1.0}
-    found = [bars for bars in (find_bars(frames, sideways) for sideways in (False, True))
+    found = [bars for bars in (find_bars(masks, sideways) for sideways in (False, True))
              if bars and bars["share_of_frames"] > BAR_WARN_SHARE]
     if not found:
         return "PASS", "no steady black bars found", {"share_of_frames": 0.0, "covered": 0.0}
@@ -578,33 +574,44 @@ def missing_stills(video, stream, seconds, held_from):
     return missing
 
 
-def check(video):
-    """Measure one video. `video` is a full path. Return its size, length and a list of checks."""
+def details(video):
+    """Read what the file says about itself. Return (everything, the main video stream, its length, the whole length)."""
     info = probe(video)
     stream = main_video_stream(info)
-    width, height, ratio = displayed_size(stream)
+    displayed_size(stream)  # stops here if there is none
     total = number(info.get("format", {}).get("duration"))
     video_seconds = (number(stream.get("duration"))
                      or clock(stream.get("tags", {}).get("DURATION")) or total)
-    seconds = total or video_seconds
-    if not seconds:
+    if not video_seconds:
         raise CannotCheck("the video's duration could not be read.")
-    if video_seconds > LONG_VIDEO:
-        print(f"Checking {video_seconds / 60:.0f} minutes of video. This can take a few minutes.", file=sys.stderr)
+    return info, stream, video_seconds, total or video_seconds
 
-    frozen, last, stops, dark, (copies, times) = scan_picture(video, stream, video_seconds)
-    if stops is None and is_cut_short(video):
-        stops = round(last, 2)
-    frozen = outside(frozen, dark)
-    bars = bars_result(sample_frames(video, stream, video_seconds))
+
+def check(video):
+    """Measure one video. `video` is a full path. Return its size, length and a list of checks."""
+    info, stream, video_seconds, seconds = details(video)
+    width, height, ratio = displayed_size(stream)
+    if video_seconds > LONG_VIDEO:
+        say(f"Checking {video_seconds / 60:.0f} minutes of video. This can take a few minutes.", sys.stderr)
+
     sounds = [s for s in info["streams"] if s.get("codec_type") == "audio"]
     # Players start with the track marked as the default, which is not always the first one.
     audio = next((s for s in sounds if s.get("disposition", {}).get("default")), sounds[0] if sounds else None)
-    sound = scan_sound(video, audio, video_seconds) if audio else None
-    # Holding the last picture is fine, but a cut-off file looks similar, so the file has to prove it.
-    held = (video_seconds - last > HELD_END
-            and picture_length(video, stream) >= video_seconds - HELD_END)
-    missing = missing_stills(video, stream, video_seconds, last if held else None)
+    with ThreadPoolExecutor(1) as pool:  # listen while the picture is being watched
+        listening = pool.submit(scan_sound, video, audio, video_seconds) if audio else None
+        frozen, last, stops, dark, (copies, times), samples, rest = scan_picture(video, stream, video_seconds)
+        sound = listening.result() if listening else None
+    if stops is None and is_cut_short(video):
+        stops = round(last, 2)
+    frozen = outside(frozen, dark)
+    bars = bars_result(samples)
+    missing = []
+    # The whole file was just read from start to end. Only look at single places if something about that was odd.
+    if rest["damaged"] or stops is not None or last < max(video_seconds * 0.75, video_seconds - 1):
+        # Holding the last picture is fine, but a cut-off file looks similar, so the file has to prove it.
+        held = (video_seconds - last > HELD_END
+                and picture_length(video, stream) >= video_seconds - HELD_END)
+        missing = missing_stills(video, stream, video_seconds, last if held else None)
     alone = round(seconds - video_seconds, 2) if audio and stops is None else 0  # sound with no picture
 
     results = [
@@ -624,5 +631,6 @@ def check(video):
          f"no picture at: {', '.join(missing)}" if missing else "pictures from start to end", {}),
     ]
     return {"seconds": round(seconds, 2), "width": width, "height": height, "ratio": round(ratio, 4),
-            "fps": frame_rate(stream),
+            "fps": frame_rate(stream), "black_parts": rest["black"], "copies": rest["copies"],
+            "colours": [stream.get(name) for name in ("pix_fmt", "color_range", "color_space")],
             "checks": [dict(zip(("id", "name", "status", "detail", "data"), result)) for result in results]}

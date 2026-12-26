@@ -70,9 +70,9 @@ def comment_text(result, old, new, pictures, picture_url="", linked=True):
     links = [f"![{label}]({picture_url + name + '?raw=true' if picture_url else name})\n" for name, label in pictures]
     if pictures and not linked:
         links = ["Before/after pictures are in this workflow run's downloadable files."]
+    if pictures and result.get("marked"):
+        links = [BOX_NOTE, "", *links]
     if not problems:  # one line, and pictures if the video looks different
-        if pictures and result.get("marked"):
-            lines += [BOX_NOTE, ""]
         return "\n".join(lines + links).rstrip() + "\n"
     if result["note"]:
         lines += [safe(result["note"]), ""]

@@ -84,7 +84,9 @@ def compare(old, new):
             if key not in skipped:
                 groups["fixed"].append(was)
         elif not was:
-            groups["new"].append(now)
+            # A video without any sound was silent there too, so a pause or a low volume is no worse.
+            silent_before = key in ("silence", "quiet") and "no_audio" in before
+            groups["existing" if silent_before else "new"].append(now)
         elif was["stretches"] and now["stretches"]:
             worse, gone = match_stretches(was["stretches"], now["stretches"], moved)
             if worse:
@@ -145,9 +147,11 @@ def judge(old, new, note=""):
 
 
 def looks_different(result, old, new, times, pictures):
-    """Change the verdict when nothing got worse but the picture changed. Only a person can judge that."""
+    """Change the verdict when the picture changed and no problem explains it. Only a person can judge that."""
     look = f"check the {'picture' if pictures == 1 else 'pictures'}" if pictures else (
         "look at " + " and ".join(filter(None, [", ".join(map(clock, times[:-1])), clock(times[-1])])))
+    if result["groups"]["new"]:  # such as lost sound, which is worse, so that stays the headline
+        return {**result, "verdict": f"{result['verdict']} The picture changed too, so {look}."}
     verdict = (f"The video looks different. No problem was found automatically, so {look}. "
                f"{extra_notes(result['groups'], old, new)}").strip()
     return {**result, "status": "changed", "verdict": verdict}

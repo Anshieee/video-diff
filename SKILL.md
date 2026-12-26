@@ -25,7 +25,7 @@ It prints the result as JSON, and saves `video-diff.json`, `before-after.html` a
    python3 -m video_diff /full/path/old.mp4 /full/path/new.mp4 --json --page --out /full/path/video-diff-out
    ```
 
-4. Act on `status`:
+4. Act on `status`. With `warn` and `fail`, open the files in `pictures` too: a scene can have changed at the same time as the sound:
 
    | `status` | Exit code | What to do |
    |---|---|---|
