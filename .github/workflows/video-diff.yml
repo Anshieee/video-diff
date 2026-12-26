@@ -1,0 +1,16 @@
+# An example, and this project's own check. Yours would look the same, with your own commands at the bottom.
+name: Video diff
+
+on: pull_request
+
+permissions: {}
+
+jobs:
+  video:
+    permissions:
+      contents: write # saves the pictures on a branch of their own
+      pull-requests: write # leaves the comment
+    uses: kc975/video-diff/.github/workflows/check.yml@main
+    with:
+      render: python3 demo/render.py demo/scenes.json out/video.mp4
+      video: out/video.mp4

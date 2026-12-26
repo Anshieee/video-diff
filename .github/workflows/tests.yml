@@ -1,0 +1,39 @@
+# The tests, on the ffmpeg versions GitHub's machines really have. A Mac's newer ffmpeg can hide a fault.
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install ffmpeg
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends ffmpeg && ffmpeg -version | head -n 1
+      - name: Run all tests
+        run: python3 -m unittest discover -s tests -v
+      - name: Install it with pip and catch the broken demo video
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install -q .
+          python3 demo/render.py demo/scenes.json "$RUNNER_TEMP/old.mp4"
+          python3 demo/render.py demo/scenes-broken.json "$RUNNER_TEMP/new.mp4"
+          cd "$RUNNER_TEMP"
+          code=0
+          venv/bin/video-diff old.mp4 new.mp4 --page || code=$?
+          test "$code" = 1
+          test -s video-diff-out/before-after.html

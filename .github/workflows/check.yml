@@ -1,0 +1,241 @@
+# The shared pull request check. Other projects call this with a few lines of their own: see "Check every pull request"
+# in the README. It renders the video from the old and the new code, compares them and leaves one comment.
+name: Shared video-diff check
+
+on:
+  workflow_call:
+    inputs:
+      render:
+        description: The command that makes your video
+        required: true
+        type: string
+      video:
+        description: Where that command saves the video, such as out/video.mp4
+        required: true
+        type: string
+      setup:
+        description: What to run first, such as npm ci
+        default: ""
+        type: string
+      folder:
+        description: The folder to run both commands in
+        default: "."
+        type: string
+      minutes:
+        description: The longest one render may take, setup included
+        default: 15
+        type: number
+
+permissions: {}
+
+concurrency:
+  group: video-diff-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  # Runs the project's own code, so it can only read.
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    env:
+      CAN_POST: ${{ github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' }}
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - name: Get the new code (the pull request merged into its base)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          path: head
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Find the commit it was merged into
+        id: base
+        run: echo "sha=$(git -C head rev-parse HEAD^1)" >> "$GITHUB_OUTPUT"
+
+      - name: Get the old code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ steps.base.outputs.sha }}
+          path: base
+          persist-credentials: false
+
+      # From this file's own project and version, so a pull request can't change how it is judged.
+      - name: Get video-diff
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: video-diff
+          persist-credentials: false
+
+      - name: Install ffmpeg
+        timeout-minutes: 8
+        run: |
+          # A slow download server can hang for a very long time, so stop waiting and try again.
+          for attempt in 1 2 3; do
+            sudo dpkg --configure -a
+            sudo timeout 60 apt-get update -qq &&
+              sudo timeout 90 apt-get install -y -qq --no-install-recommends ffmpeg && exit 0
+            sleep 5
+          done
+          exit 1
+
+      # A failed render must not stop the job: the comment has to say what happened.
+      - name: Render the old video
+        continue-on-error: true
+        timeout-minutes: ${{ inputs.minutes }}
+        env:
+          SETUP: ${{ inputs.setup }}
+          RENDER: ${{ inputs.render }}
+          FOLDER: ${{ inputs.folder }}
+          VIDEO: ${{ inputs.video }}
+        run: |
+          cd "base/$FOLDER"
+          rm -f -- "$VIDEO" # a copy saved in the project must not pass for a new render
+          mkdir -p -- "$(dirname -- "$VIDEO")"
+          bash -euo pipefail -c "$SETUP"
+          bash -euo pipefail -c "$RENDER"
+          cp -- "$VIDEO" "$RUNNER_TEMP/old.mp4"
+
+      - name: Render the new video
+        continue-on-error: true
+        timeout-minutes: ${{ inputs.minutes }}
+        env:
+          SETUP: ${{ inputs.setup }}
+          RENDER: ${{ inputs.render }}
+          FOLDER: ${{ inputs.folder }}
+          VIDEO: ${{ inputs.video }}
+        run: |
+          cd "head/$FOLDER"
+          rm -f -- "$VIDEO" # a copy saved in the project must not pass for a new render
+          mkdir -p -- "$(dirname -- "$VIDEO")"
+          bash -euo pipefail -c "$SETUP"
+          bash -euo pipefail -c "$RENDER"
+          cp -- "$VIDEO" "$RUNNER_TEMP/new.mp4"
+
+      - name: Compare the videos
+        id: compare
+        run: |
+          args=(--old "$RUNNER_TEMP/old.mp4" --new "$RUNNER_TEMP/new.mp4" --old-optional --comment --out "$RUNNER_TEMP/results")
+          if [ "$CAN_POST" = "true" ]; then
+            args+=(--picture-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/video-diff-pictures/pr-$PR_NUMBER/$HEAD_SHA/")
+          else
+            args+=(--unlinked-pictures)
+          fi
+          code=0
+          (cd video-diff && python3 -m video_diff "${args[@]}") || code=$?
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          cat "$RUNNER_TEMP/results/comment.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep the comment and pictures
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: video-diff
+          path: ${{ runner.temp }}/results
+          retention-days: 7
+
+      - name: Pass or fail
+        env:
+          CODE: ${{ steps.compare.outputs.code }}
+        run: exit "${CODE:-2}"
+
+  # Can write, so it runs no project code and treats the files it receives as untrusted.
+  comment:
+    needs: check
+    if: >-
+      !cancelled() && github.actor != 'dependabot[bot]' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write # pushes pictures to the video-diff-pictures branch
+      pull-requests: write # creates or updates the one comment
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - name: Get the comment and pictures
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: video-diff
+          path: ${{ runner.temp }}/received
+
+      - name: Keep only what is expected
+        run: |
+          cd "$RUNNER_TEMP"
+          python3 -I - <<'PYTHON'
+          import os, re, stat
+          from pathlib import Path
+
+          MARKER = "<!-- video-diff -->\n"
+          received, clean = Path("received"), Path("clean")
+          clean.mkdir()
+
+          def read(path, limit):
+              try:
+                  info = os.lstat(path)
+              except OSError:
+                  return None
+              if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+                  return None
+              return path.read_bytes()
+
+          comment = None
+          if received.is_dir() and not received.is_symlink():
+              comment = read(received / "comment.md", 60000)
+              for number in range(1, 6):
+                  name = f"before-after-{number}.jpg"
+                  data = read(received / name, 200000)
+                  if data and data[:3] == b"\xff\xd8\xff":
+                      (clean / name).write_bytes(data)
+          text = comment.decode("utf-8", "replace") if comment else ""
+          if not text.startswith(MARKER):
+              text = MARKER + "\u274c Could not check this change. See the workflow run for details.\n"
+          (clean / "comment.md").write_text(text.replace("@", "&#64;"), encoding="utf-8")
+          PYTHON
+
+      - name: Publish the pictures
+        run: |
+          compgen -G "$RUNNER_TEMP/clean/*.jpg" > /dev/null || exit 0
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')
+          echo "::add-mask::$auth"
+          folder="pr-$PR_NUMBER/$HEAD_SHA"
+          for attempt in 1 2 3; do
+            cd "$(mktemp -d)"
+            git init -q
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git config http.extraheader "AUTHORIZATION: basic $auth"
+            git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+            if git fetch -q --depth=1 origin video-diff-pictures; then
+              git checkout -q -b video-diff-pictures FETCH_HEAD
+            else
+              git checkout -q --orphan video-diff-pictures
+            fi
+            mkdir -p "$folder"
+            cp "$RUNNER_TEMP"/clean/*.jpg "$folder/"
+            git add "$folder"
+            if git diff --cached --quiet; then exit 0; fi
+            git commit -q -m "Pictures for pull request $PR_NUMBER"
+            if git push -q origin HEAD:video-diff-pictures; then exit 0; fi
+            sleep $((attempt * 5))
+          done
+          echo "Could not publish the pictures." >&2
+          exit 1
+
+      - name: Create or update the comment
+        if: ${{ !cancelled() }}
+        run: |
+          ids=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" --jq \
+            '.[] | select(.user.login == "github-actions[bot]" and (.body | startswith("<!-- video-diff -->"))) | .id')
+          id=${ids%%$'\n'*}
+          if [ -n "$id" ]; then
+            gh api --silent -X PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$id" -F "body=@$RUNNER_TEMP/clean/comment.md"
+          else
+            gh api --silent "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" -F "body=@$RUNNER_TEMP/clean/comment.md"
+          fi

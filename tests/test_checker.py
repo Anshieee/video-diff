@@ -1,0 +1,124 @@
+"""Tests of the measurements that came from shorts-qa. Its own repository tests them in more depth."""
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from video_diff import checker, measure, tools  # noqa: E402
+from video_diff.compare import judge  # noqa: E402
+
+CUTS = "negate=enable='lt(mod(t,4),2)'"  # flips the colours every 2 seconds, like a hard cut
+BRIGHT = "testsrc2=size=1080x1920:rate=30:duration=6,eq=brightness=0.3"
+
+
+def ffmpeg(*words):
+    subprocess.run(["ffmpeg", "-v", "error", "-nostdin", "-y", *map(str, words)], check=True)
+
+
+def box(where, when="1", color="0x161616"):
+    return f"drawbox={where}:color={color}:t=fill:enable='{when}'"
+
+
+class Measurements(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        folder = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(folder.cleanup)
+        cls.work = Path(folder.name).resolve()
+        cls.good = cls.make("good.mp4")
+
+    @classmethod
+    def make(cls, name, size="1080x1920", video=CUTS, sound="anull", picture=None, seconds=8):
+        path = cls.work / name
+        ffmpeg("-f", "lavfi", "-i", picture or f"testsrc2=size={size}:rate=10:duration={seconds}",
+               "-f", "lavfi", "-i", f"sine=duration={seconds}", "-af", sound, "-c:a", "aac",
+               "-vf", video, "-c:v", "mpeg4", "-q:v", "3", path)
+        return path
+
+    def assert_found(self, video, **expected):
+        """Every check that is not named in `expected` must be fine. Return the data of all checks."""
+        report = checker.check(video)
+        found = {c["id"]: c["status"] for c in report["checks"] if c["status"] not in ("PASS", "INFO")}
+        self.assertEqual(found, expected, report)
+        return {c["id"]: c["data"] for c in report["checks"]}
+
+    def test_good_videos_of_any_shape(self):
+        self.assert_found(self.good)
+        for size in ("1920x1080", "1080x1080", "640x360"):
+            with self.subTest(size):
+                video = self.make(f"{size}.mp4", size)
+                self.assert_found(video)
+                self.assertEqual("{width}x{height}".format(**checker.check(video)), size)
+
+    def test_bars_in_a_tall_and_a_wide_video(self):
+        tall = self.make("letter.mp4", video=f"{CUTS},scale=1080:608,pad=1080:1920:-1:-1:black,setsar=1")
+        self.assertEqual(self.assert_found(tall, black_bars="FAIL")["black_bars"]["side"], "top and bottom")
+        wide = self.make("pillar.mp4", "1440x1080", video=f"{CUTS},pad=1920:1080:-1:-1:black")
+        self.assertEqual(self.assert_found(wide, black_bars="FAIL")["black_bars"]["side"], "left and right")
+
+    def test_picture_on_a_black_background_is_not_called_bars(self):
+        card = self.make("card.mp4", video=f"{CUTS},scale=720:720,pad=1080:1920:-1:-1:black,setsar=1")
+        self.assertFalse(self.assert_found(card, black_bars="WARN")["black_bars"]["certain"])
+
+    def test_sound(self):
+        gap = self.assert_found(self.make("gap.mp4", sound="volume=enable='between(t,3,5)':volume=0"), dead_air="WARN")
+        self.assertAlmostEqual(gap["dead_air"]["gaps"][0][0], 3, delta=0.25)
+        self.assert_found(self.make("early.mp4", sound="atrim=end=5"), dead_air="WARN")
+        self.assert_found(self.make("mute.mp4", sound="volume=0.002"), loudness="FAIL", dead_air="SKIP")
+        self.assert_found(self.make("loud.mp4", sound="volume=40"), loudness="WARN")
+
+    def test_frozen_picture_and_picture_that_ends_early(self):
+        frozen = self.assert_found(self.make("photo.mp4", video="loop=loop=-1:size=1,trim=end=8"), frozen_picture="WARN")
+        self.assertAlmostEqual(frozen["frozen_picture"]["stretches"][0][1], 8, delta=0.25)
+        self.assert_found(self.make("lost.mp4", video=f"{CUTS},trim=end=5"), duration="WARN")
+
+    def test_strips_and_flicker(self):
+        clean = self.make("clean.mp4", picture=BRIGHT, video="null", seconds=6)
+        self.assert_found(clean)
+        strip = self.make("strip.mp4", picture=BRIGHT, video=box("y=1584:w=iw:h=336", "between(t,1.99,3.99)"), seconds=6)
+        self.assertEqual(list(self.assert_found(strip, glitches="WARN")["glitches"]["strips"]), ["bottom"])
+        blinks = "+".join(f"eq(n,{n})" for n in (90, 92, 93, 95, 97))
+        slab = self.make("slab.mp4", picture=BRIGHT, video=box("w=650:h=900", blinks, "black"), seconds=6)
+        self.assertEqual(len(self.assert_found(slab, glitches="WARN")["glitches"]["slabs"]), 1)
+        # Compared with the clean video, both are new, and going back fixes them.
+        clean, strip, slab = map(measure.measure, (clean, strip, slab))
+        result = judge(clean, strip)
+        self.assertEqual((result["status"], result["verdict"]),
+                         ("warn", "Worth a look: there is an empty dark strip at the bottom of the picture from 0:02 to 0:04."))
+        self.assertEqual([p["id"] for p in judge(clean, slab)["groups"]["new"]], ["flicker"])
+        self.assertEqual([p["id"] for p in judge(slab, clean)["groups"]["fixed"]], ["flicker"])
+
+    def test_file_that_was_cut_off(self):
+        whole, cut = self.work / "whole.mp4", self.work / "cut.mp4"
+        ffmpeg("-i", self.good, "-c", "copy", "-movflags", "+faststart", whole)
+        self.assert_found(whole)
+        cut.write_bytes(whole.read_bytes()[:int(whole.stat().st_size * 0.9)])
+        self.assert_found(cut, duration="FAIL")
+        result = judge(measure.measure(whole), measure.measure(cut))
+        self.assertEqual((result["exit_code"], result["groups"]["new"][0]["id"]), (1, "cutoff"))
+
+    def test_a_render_that_stopped_almost_at_once(self):
+        clip, longer = (self.make(f"{n}s.mp4", video="null", seconds=n) for n in (1, 2))
+        good, clip, longer = map(measure.measure, (self.good, clip, longer))
+        self.assertEqual([p["id"] for p in judge(good, clip)["groups"]["new"]], ["too_short"])
+        self.assertEqual(judge(longer, clip)["exit_code"], 0, "both were short on purpose")
+
+    def test_a_long_video_has_no_length_limit(self):
+        long = self.work / "long.mp4"
+        ffmpeg("-f", "lavfi", "-i", "testsrc2=size=180x320:rate=5:duration=200", "-f", "lavfi", "-i", "sine=duration=200",
+               "-c:v", "mpeg4", "-c:a", "aac", long)
+        self.assert_found(long)
+        self.assertAlmostEqual(checker.check(long)["seconds"], 200, delta=0.5)
+
+    def test_files_that_are_not_videos(self):
+        ffmpeg("-i", self.good, "-frames:v", "1", "-update", "1", self.work / "photo.png")
+        ffmpeg("-i", self.good, "-vn", "-c", "copy", self.work / "sound.m4a")
+        for name, says in (("photo.png", "is a picture"), ("sound.m4a", "no video in it")):
+            with self.assertRaisesRegex(tools.CannotCheck, says):
+                checker.check(self.work / name)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,48 @@
+# Contributing
+
+> **Draft.** This will change once other people start using the project.
+
+Thanks for helping! The most useful thing right now is **a video that fooled it**: something that broke and was missed, or something fine that was reported.
+
+## Report a wrong answer
+
+[Open an issue](https://github.com/kc975/video-diff/issues) with:
+
+- what you saw in the video, and what video-diff said
+- the `video-diff.json` file from the results folder
+- the two videos, only if they are yours to share. Otherwise, describe how to make a small one that shows the same thing
+
+## Change the code
+
+You need Python 3.9 or newer, and ffmpeg. There is nothing else to install.
+
+1. For anything bigger than a typo, open an issue first so we can agree on the idea.
+2. Make one change on a new branch, with a test that fails without it.
+3. Run the tests. They make their own tiny videos and take a few minutes:
+
+   ```bash
+   python3 -m unittest discover -s tests
+   ```
+
+4. Open a pull request. GitHub runs the same tests on three versions of ffmpeg.
+
+| File | What is in it |
+|---|---|
+| `video_diff/cli.py` | The command and its options |
+| `video_diff/checker.py` | Measures one video. From [shorts-qa](https://github.com/kc975/shorts-qa), so please offer fixes there too |
+| `video_diff/measure.py` | Turns measurements into problems a viewer would notice |
+| `video_diff/compare.py` | Decides what is new, fixed or already there |
+| `video_diff/pictures.py` | Picks moments and draws the before/after pictures |
+| `video_diff/report.py` | Writes the terminal text, JSON, page and comment |
+| `.github/workflows/check.yml` | The check other projects use on their pull requests |
+
+## Ground rules
+
+- **Only Python's standard library and ffmpeg.** No packages to install.
+- **Never loosen a limit just to make one video pass.** Explain why it is wrong, and describe the video that showed it.
+- **The workflow job that runs project code stays read-only.**
+- **Never commit a video or private details.** Keep names, emails, keys and home folder paths out of files and pictures.
+- **Write in plain English.**
+- **AI help is welcome.** Say so in your pull request, and check the result yourself first.
+
+By contributing, you agree that your work is shared under this project's [MIT License](LICENSE).

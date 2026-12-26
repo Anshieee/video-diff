@@ -1,0 +1,499 @@
+"""Tests of the comparison itself, with tiny made-up videos."""
+import contextlib
+import html
+import io
+import json
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+from urllib.parse import unquote
+
+REPO = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO))
+from video_diff import checker, cli, compare, measure, pictures, report  # noqa: E402
+
+COLORS = ("0x1d2b64", "0xffd95c", "0x6a2a80", "0x9ff0d8")
+SCENE = 2  # seconds
+
+
+def make_video(path, black=(), letterbox=False, audio=True, silent=(), seconds=(SCENE,) * 4):
+    """A moving box on a new background colour per scene, with a steady tone."""
+    width, height = (1080, 1080) if letterbox else (1080, 1920)
+    chains = []
+    for number, length in enumerate(seconds):
+        color = "black" if number in black else COLORS[number % len(COLORS)]
+        chain = f"color={color}:s={width}x{height}:r=10:d={length}"
+        if number not in black:
+            chain += (f"[bg{number}];color=red:s=500x500:r=10:d={length}[box{number}];"
+                      f"[bg{number}][box{number}]overlay=x='100+300*t':y='200+100*t':shortest=1")
+        chains.append(f"{chain},format=yuv420p[v{number}]")
+    joined = "".join(f"[v{n}]" for n in range(len(seconds)))
+    graph = ";".join(chains) + f";{joined}concat=n={len(seconds)},pad=1080:1920:-1:-1:black[v]"
+    command = ["ffmpeg", "-v", "error", "-nostdin", "-y", "-filter_complex", graph]
+    if audio:
+        total = sum(seconds)
+        mute = "".join(f",volume=0:enable='between(t,{a},{b})'" for a, b in silent)
+        command[4:4] = ["-f", "lavfi", "-i", f"sine=frequency=300:sample_rate=22050:duration={total}"]
+        command += ["-map", "[v]", "-map", "0:a", "-af", f"volume=2{mute}", "-c:a", "aac"]
+    else:
+        command += ["-map", "[v]"]
+    command += ["-c:v", "libx264", "-preset", "ultrafast", "-threads", "2", str(path)]
+    subprocess.run(command, check=True)
+
+
+class Matching(unittest.TestCase):
+    def test_same_stretch_is_not_new(self):
+        self.assertEqual(compare.match_stretches([[2, 7]], [[2.1, 7]], False), ([], []))
+
+    def test_shifted_stretch_is_not_new_when_length_changed(self):
+        self.assertEqual(compare.match_stretches([[2, 7]], [[9, 14]], True), ([], []))
+
+    def test_extra_stretch_is_the_only_new_one(self):
+        self.assertEqual(compare.match_stretches([[2, 7]], [[2, 7], [10, 15]], False), ([[10, 15]], []))
+
+    def test_much_longer_stretch_is_worse(self):
+        self.assertEqual(compare.match_stretches([[2, 7]], [[2, 12]], False)[0], [[2, 12]])
+
+    def test_untrusted_text_is_made_harmless(self):
+        text = report.safe("a\n@team <img src=x> [link](http://x.test) #12 `code` |")
+        for bad in ("\n", "@", "<img", "[link]", " #1", "http://", " `", " |"):
+            self.assertNotIn(bad, text)
+
+
+class StyleIsNotABreak(unittest.TestCase):
+    """On a real project, dark backgrounds caused many alarms, and nothing was broken."""
+
+    def groups(self, *problems):
+        found = {key: {"id": key, "level": "WARN", "text": text, "stretches": None} for key, text in problems}
+        plain = {"path": "x.mp4", "seconds": 8.0, "width": 1920, "height": 1080, "ratio": 1.7778, "problems": {}}
+        return compare.compare(plain, dict(plain, problems=found)), compare.compare(dict(plain, problems=found), plain)
+
+    def test_dark_edges_are_left_out(self):
+        for groups in self.groups(("bars", measure.DARK_EDGES)):
+            self.assertEqual(groups, {"new": [], "fixed": [], "existing": []})
+
+    def test_real_black_bars_still_count(self):
+        added, removed = self.groups(("bars", "there are black bars above and below the picture"))
+        self.assertEqual([p["id"] for p in added["new"]], ["bars"])
+        self.assertEqual([p["id"] for p in removed["fixed"]], ["bars"])
+
+
+class TinyNumbers(unittest.TestCase):
+    """ffmpeg writes 0.000015 as 1.5e-05. Reading that as 1.5 makes a still picture look like it moves."""
+    VIDEO = {"path": "x.mp4", "seconds": 8.0, "width": 1080, "height": 1920, "ratio": 0.5625}
+
+    def with_output(self, text, module=measure):
+        return mock.patch.object(module, "run", return_value=subprocess.CompletedProcess([], 0, text, ""))
+
+    def test_still_part(self):
+        with self.with_output("YDIF=0\n" + "YDIF=1.54321e-05\n" * 9):
+            self.assertTrue(measure.nearly_still(self.VIDEO, [0, 5]))
+        with self.with_output("YDIF=0\n" + "YDIF=1.54321\n" * 9):
+            self.assertFalse(measure.nearly_still(self.VIDEO, [0, 5]))
+
+    def test_dark_part(self):
+        with self.with_output("YAVG=9.2e-05\n" * 5):
+            self.assertLess(measure.lit(self.VIDEO, [0, 2]), 0.001)
+
+    def test_unchanged_picture(self):
+        with self.with_output("frame:0 pts:0 pts_time:0.5\nlavfi.signalstats.YAVG=3.5e-05\n", pictures) as ran, \
+                mock.patch.object(pictures, "grab") as grab:
+            self.assertEqual(pictures.biggest_changes(self.VIDEO, self.VIDEO), [])
+        grab.assert_not_called()
+        self.assertEqual(ran.call_count, 2, "one look for clear changes and one for soft ones, then it should stop")
+
+
+class YellowBox(unittest.TestCase):
+    """Only a change that covers a small part of the picture gets outlined."""
+    size = (200, 100)
+
+    def picture(self, *parts):
+        canvas = pictures.Canvas(*self.size, (20, 20, 20))
+        for part in parts:
+            canvas.fill(*part, (240, 240, 240))
+        return bytes(canvas.pixels)
+
+    def box(self, *parts):
+        return pictures.changed_box(self.picture(), self.picture(*parts), *self.size)
+
+    def test_small_change_is_outlined(self):
+        self.assertEqual(self.box((40, 20, 60, 30)), (40, 20, 100, 50))
+
+    def test_big_change_or_none_is_not(self):
+        self.assertIsNone(self.box((10, 10, 180, 80)))
+        self.assertIsNone(self.box())
+
+    def test_a_lone_pixel_does_not_stretch_it(self):
+        self.assertEqual(self.box((40, 20, 60, 30), (190, 90, 2, 2)), (40, 20, 100, 50))
+
+    def test_the_line_stays_outside_what_changed(self):
+        canvas = pictures.Canvas(*self.size, (20, 20, 20))
+        pictures.outline(canvas, 0, 0, self.size, (40, 20, 100, 50))
+        inside = [canvas.pixels[(y * 200 + x) * 3] for y in range(20, 50) for x in range(40, 100)]
+        self.assertEqual(set(inside), {20})
+        self.assertIn(bytes((255, 214, 10)), bytes(canvas.pixels))
+
+
+class EndToEnd(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.folder = tempfile.TemporaryDirectory()
+        cls.work = Path(cls.folder.name)
+        videos = {"good": {}, "black": {"black": (2,)}, "letterbox": {"letterbox": True},
+                  "mute": {"audio": False}, "gap": {"silent": [(1, 2.5)]},
+                  "two_gaps": {"silent": [(1, 2.5), (5, 6.5)]}, "shorter": {"seconds": (2, 2, 2)}}
+        for name, options in videos.items():
+            make_video(cls.work / f"{name}.mp4", **options)
+        # Checking the same file again gives the same answer, so only do it once.
+        real, cache = checker.check, {}
+
+        def cached(video):
+            if video not in cache:
+                cache[video] = real(video)
+            return cache[video]
+        patch = mock.patch.object(checker, "check", cached)
+        patch.start()
+        cls.addClassCleanup(cls.folder.cleanup)
+        cls.addClassCleanup(patch.stop)
+
+    def video(self, name):
+        return self.work / f"{name}.mp4"
+
+    def twin(self, video):
+        """The same video in another file. Comparing a file with itself is refused, because that is always a mistake."""
+        copy = video.with_name(f"twin-{video.name}")
+        shutil.copy(video, copy)
+        return copy
+
+    def check(self, old, new, *extra):
+        out = self.work / "out" / self.id()
+        words = ["--new", str(new), "--out", str(out), "--comment", *extra]
+        if old:
+            words += ["--old", str(old), "--old-optional"]
+        with contextlib.redirect_stdout(io.StringIO()) as printed, contextlib.redirect_stderr(io.StringIO()):
+            code = cli.main(words)
+        self.printed = printed.getvalue()
+        comment = (out / "comment.md").read_text(encoding="utf-8")
+        result = json.loads((out / "video-diff.json").read_text(encoding="utf-8"))
+        self.assertTrue(comment.startswith(report.MARKER + "\n"))
+        for text in (comment, json.dumps(result)):
+            self.assertNotIn(str(self.work), text, "a local folder path leaked")
+        saved = sorted(out.glob("*.jpg"))
+        self.assertLessEqual(len(saved), pictures.MAX_PICTURES)
+        self.assertEqual([p.name for p in saved], result["pictures"])
+        for p in saved:
+            self.assertLess(p.stat().st_size, 200_000)
+            self.assertEqual(p.read_bytes()[:2], b"\xff\xd8")
+        return code, comment, result
+
+    def ids(self, result, group="new_problems"):
+        return [p["id"] for p in result[group]]
+
+    def test_nothing_changed_is_one_line(self):
+        code, comment, result = self.check(self.video("good"), self.twin(self.video("good")))
+        self.assertEqual(code, 0)
+        self.assertEqual(comment.splitlines()[1:], ["\u2705 Nothing got worse."])
+        self.assertEqual(result["pictures"], [])
+
+    def test_black_scene_shorter_than_the_freeze_limit_fails(self):
+        code, comment, result = self.check(self.video("good"), self.video("black"))
+        self.assertEqual(code, 1)
+        self.assertEqual(self.ids(result), ["black"])
+        self.assertIn("This change broke the video: the picture is black from 0:04 to 0:06", comment)
+        self.assertEqual(result["pictures"], ["before-after-1.jpg"])
+
+    def card(self, name, text=True, seconds=2, height=50):
+        """The good video with one scene swapped for black, with or without a line of small text-like blocks."""
+        path = self.work / f"{name}.mp4"
+        blocks = "".join(f",drawbox=x={300 + 60 * n}:y=900:w=40:h={height}:color=white:t=fill:enable='between(t,2,{1.95 + seconds})'"
+                         for n in range(8 if text else 0))
+        subprocess.run(["ffmpeg", "-v", "error", "-nostdin", "-y", "-i", str(self.video("good")), "-vf",
+                        f"drawbox=color=black:t=fill:enable='between(t,2,{1.95 + seconds})'{blocks}", "-c:v", "libx264",
+                        "-preset", "ultrafast", "-c:a", "copy", str(path)], check=True)
+        return path
+
+    def test_dark_title_card_is_not_called_black(self):
+        card, plain = self.card("card"), self.card("plain", text=False)
+        code, comment, result = self.check(card, self.twin(card))  # it was always there
+        self.assertEqual((code, self.ids(result)), (0, []))
+        code, comment, result = self.check(self.video("good"), card)  # it is new, so point it out but do not fail
+        self.assertEqual((code, self.ids(result)), (0, ["almost_black"]))
+        self.assertIn("almost all black", comment)
+        code, comment, result = self.check(card, plain)  # its text went missing
+        self.assertEqual((code, self.ids(result)), (1, ["black"]))
+        code, comment, result = self.check(plain, card)  # better, not worse
+        self.assertEqual((code, self.ids(result)), (0, []))
+        code, comment, result = self.check(None, card)  # with nothing to compare, a title card is not a problem
+        self.assertNotIn("almost_black", self.ids(result))
+
+    def test_harmless_change_is_shown_but_not_judged(self):
+        moved = self.work / "moved.mp4"
+        subprocess.run(["ffmpeg", "-v", "error", "-nostdin", "-y", "-i", str(self.video("good")), "-vf",
+                        "drawbox=x=200:y=1500:w=400:h=200:color=white:t=fill:enable='between(t,5,5.9)'", "-c:v", "libx264",
+                        "-preset", "ultrafast", "-c:a", "copy", str(moved)], check=True)
+        code, comment, result = self.check(self.video("good"), moved)
+        self.assertEqual((code, self.ids(result), result["pictures"]), (0, [], ["before-after-1.jpg"]))
+        self.assertTrue(comment.splitlines()[1].startswith("\U0001f440 The video looks different."))
+        self.assertNotIn("\u2705", comment)  # a tick would tell people not to look
+        self.assertNotIn("<details>", comment)
+        self.assertIn("![Before and after", comment)
+        self.assertIn("at 0:05", comment)
+        self.assertIn("a yellow box marks it", comment)
+        _, comment, _ = self.check(self.video("good"), moved, "--unlinked-pictures")
+        self.assertIn("downloadable files", comment)
+        self.assertNotIn("![", comment)
+
+    def test_page_plays_both_videos_and_jumps_to_the_problem(self):
+        odd = self.work / 'a "b" & <i>.mp4'
+        shutil.copy(self.video("black"), odd)
+        self.check(self.video("good"), odd, "--page")
+        out = self.work / "out" / self.id()
+        page = (out / "before-after.html").read_text(encoding="utf-8")
+        sources = re.findall(r'<video [^>]*src="([^"]+)"', page)
+        self.assertEqual([(out / unquote(html.unescape(s))).resolve().name for s in sources], ["good.mp4", odd.name])
+        self.assertTrue(all((out / unquote(html.unescape(s))).is_file() for s in sources))
+        self.assertIn('data-at="5.00"', page)  # the middle of the black scene
+        self.assertIn("the picture is black from 0:04 to 0:06", page)
+        self.assertNotIn(str(self.work), page, "a local folder path leaked")
+        self.assertNotIn("<i>", page)
+        self.assertTrue(self.printed.startswith("\u274c This change broke the video: the picture is black from 0:04 to 0:06."))
+        self.assertIn(f"Side by side: {out.resolve() / 'before-after.html'}\n", self.printed)
+        self.assertNotRegex(self.printed, r"<!--|\*\*|\\|&#")
+        self.check(self.video("good"), odd)
+        self.assertFalse((out / "before-after.html").exists(), "an old page was left behind")
+
+    def test_soft_colour_change_is_shown(self):
+        warmer = self.work / "warmer.mp4"
+        subprocess.run(["ffmpeg", "-v", "error", "-nostdin", "-y", "-i", str(self.video("good")), "-vf",
+                        "hue=h=12:enable='between(t,2,3.9)'", "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "copy",
+                        str(warmer)], check=True)
+        code, comment, result = self.check(self.video("good"), warmer)
+        self.assertEqual((code, self.ids(result), len(result["pictures"])), (0, [], 1))
+        self.assertIn("The video looks different", comment)
+        self.assertRegex(comment, r"at 0:0[23]")
+        with mock.patch.object(pictures, "SOFT_SHARE", 2):  # without the soft check this change would be missed
+            self.assertIn("Nothing got worse", self.check(self.video("good"), warmer)[1])
+
+    def test_same_picture_saved_again_shows_nothing(self):
+        again = self.work / "again.mp4"
+        subprocess.run(["ffmpeg", "-v", "error", "-nostdin", "-y", "-i", str(self.video("good")), "-c:v", "libx264",
+                        "-crf", "34", "-c:a", "copy", str(again)], check=True)
+        code, comment, result = self.check(self.video("good"), again)
+        self.assertEqual((code, comment.splitlines()[1:], result["pictures"]), (0, ["\u2705 Nothing got worse."], []))
+
+    def test_lost_text_on_a_dark_background_is_black_and_smaller_text_is_not(self):
+        text, dot = self.card("text", height=200), self.card("dot", height=2)  # almost nothing left, but not quite nothing
+        code, comment, result = self.check(text, dot)
+        self.assertEqual((code, self.ids(result)), (1, ["black"]))
+        code, comment, result = self.check(text, self.card("smaller", height=90))
+        self.assertEqual((code, self.ids(result)), (0, []))
+
+    def test_quiet_sound_is_not_called_loud(self):
+        faint = self.work / "faint.mp4"
+        subprocess.run(["ffmpeg", "-v", "error", "-nostdin", "-y", "-i", str(self.video("good")), "-c:v", "copy",
+                        "-af", "volume=-18dB", "-c:a", "aac", str(faint)], check=True)
+        code, comment, result = self.check(self.video("good"), faint)
+        self.assertNotIn("distort", comment)
+        self.assertIn(self.ids(result), (["quiet"],))
+
+    def test_frozen_stretch_is_a_warning_only(self):
+        still = self.work / "still.mp4"
+        subprocess.run(["ffmpeg", "-v", "error", "-nostdin", "-y", "-i", str(self.video("good")), "-vf",
+                        "trim=0:2,tpad=stop_mode=clone:stop_duration=6", "-c:v", "libx264", "-preset",
+                        "ultrafast", "-c:a", "copy", str(still)], check=True)
+        code, comment, result = self.check(self.video("good"), still)
+        self.assertEqual(code, 0)
+        self.assertEqual(self.ids(result), ["frozen"])
+        self.assertIn("Worth a look", comment)
+
+    def edited(self, name, filters):
+        """The good video with something drawn on it or stopped."""
+        path = self.work / f"{name}.mp4"
+        subprocess.run(["ffmpeg", "-v", "error", "-nostdin", "-y", "-i", str(self.video("good")), "-vf", filters,
+                        "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "copy", str(path)], check=True)
+        return path
+
+    def test_part_that_was_already_still_is_neither_new_nor_fixed(self):
+        stop = "trim=0:2,tpad=stop_mode=clone:stop_duration=6"
+        still = self.edited("still_all_along", stop)
+        word = self.edited("still_with_a_word", f"{stop},drawbox=x=100:y=1500:w=500:h=200:color=white:t=fill:enable='gt(t,5)'")
+        self.assertIn("frozen", measure.measure(still)["problems"])
+        self.assertNotIn("frozen", measure.measure(word)["problems"])
+        for old, new in ((word, still), (still, word)):
+            code, comment, result = self.check(old, new)
+            self.assertEqual((code, self.ids(result), self.ids(result, "fixed_problems")), (0, [], []))
+
+    def test_slow_zoom_that_stops_is_still_noticed(self):
+        stopped = self.edited("zoom_stopped", "trim=0:0.1,loop=79:1,setpts=N/10/TB")
+        for speed in (0.02, 0.05):  # slower than this and the checker calls the zoom itself frozen
+            zoom = self.edited(f"zoom{speed}", "trim=0:0.1,loop=79:1,setpts=N/10/TB,"
+                                               f"zoompan=z='1+{speed}*on/10':d=1:s=1080x1920:fps=10")
+            code, comment, result = self.check(zoom, stopped)
+            self.assertEqual((code, self.ids(result)), (0, ["frozen"]), speed)
+
+    def test_changes_in_different_scenes_each_get_a_picture(self):
+        two = self.edited("two_changes", "drawbox=x=100:y=1500:w=800:h=300:color=white:t=fill:enable='between(t,0.5,1.9)',"
+                                         "drawbox=x=300:y=1500:w=200:h=100:color=white:t=fill:enable='between(t,6.5,7.9)'")
+        code, comment, result = self.check(self.video("good"), two)
+        self.assertEqual((code, self.ids(result), len(result["pictures"])), (0, [], 2))
+        self.assertIn("check the pictures", comment)
+
+    def test_picture_waits_until_an_animation_has_settled(self):
+        # The wide bar covers more of the picture while it slides past, but the small one is there to stay.
+        plain = self.work / "plain.mp4"
+        subprocess.run(["ffmpeg", "-v", "error", "-nostdin", "-y", "-f", "lavfi", "-i", "color=0x1d2b64:s=1080x1920:r=10:d=8",
+                        "-c:v", "libx264", "-preset", "ultrafast", str(plain)], check=True)
+        slide = self.work / "slide.mp4"
+        subprocess.run(["ffmpeg", "-v", "error", "-nostdin", "-y", "-i", str(plain), "-vf",
+                        "drawbox=x=0:y=300+600*(t-2):w=1080:h=500:color=white:t=fill:enable='between(t,2,3.05)',"
+                        "drawbox=x=0:y=900:w=1080:h=350:color=white:t=fill:enable='between(t,3.1,6)'",
+                        "-c:v", "libx264", "-preset", "ultrafast", str(slide)], check=True)
+        old, new = (measure.measure(p) for p in (plain, slide))
+        first = pictures.biggest_changes(old, new)[0]
+        self.assertTrue(3.5 <= first <= 5, first)
+
+    def test_letterbox_fails(self):
+        code, comment, result = self.check(self.video("good"), self.video("letterbox"))
+        self.assertEqual(code, 1)
+        self.assertEqual(self.ids(result), ["bars"])
+        self.assertIn("black bars above and below", comment)
+        self.assertTrue(result["pictures"])
+
+    def test_lost_audio_fails_without_pictures(self):
+        code, comment, result = self.check(self.video("good"), self.video("mute"))
+        self.assertEqual(code, 1)
+        self.assertEqual(self.ids(result), ["no_audio"])
+        self.assertEqual(result["fixed_problems"], [])
+        self.assertEqual(result["pictures"], [])
+        self.assertIn("This change broke the video: there is no sound", comment)
+
+    def test_problem_fixed(self):
+        code, comment, result = self.check(self.video("black"), self.video("good"))
+        self.assertEqual(code, 0)
+        self.assertEqual(self.ids(result, "fixed_problems"), ["black"])
+        self.assertIn("No longer a problem: the picture is black", comment.splitlines()[1])
+        self.assertEqual(result["pictures"], ["before-after-1.jpg"])  # to show the fix
+
+    def test_restored_sound_and_size_read_correctly(self):
+        _, comment, _ = self.check(self.video("mute"), self.video("good"))
+        self.assertIn("No longer a problem: there is no sound", comment)
+        _, comment, _ = self.check(self.video("letterbox"), self.video("good"))
+        self.assertIn("No longer a problem: there are black bars", comment)
+
+    def test_first_run_without_sound_does_not_claim_a_change(self):
+        _, comment, result = self.check(None, self.video("mute"))
+        self.assertIn("The new video has 1 problem: there is no sound", result["verdict"])
+        for word in ("broke", "gone", "is now"):
+            self.assertNotIn(word, comment)
+
+    def test_long_black_stretch_is_one_problem(self):
+        new = self.work / "three_black.mp4"
+        make_video(new, black=(1, 2, 3))
+        _, comment, result = self.check(self.video("good"), new)
+        self.assertEqual(self.ids(result), ["black"])
+        self.assertNotIn("more problem", comment)
+
+    def test_problem_past_the_end_of_the_old_video(self):
+        new = self.work / "longer.mp4"
+        make_video(new, black=(4,), seconds=(2,) * 5)
+        code, _, result = self.check(self.video("good"), new)
+        self.assertEqual((code, self.ids(result), len(result["pictures"])), (1, ["black"], 1))
+
+    def test_old_warning_is_not_new(self):
+        code, comment, result = self.check(self.video("gap"), self.twin(self.video("gap")))
+        self.assertEqual((code, self.ids(result), self.ids(result, "older_problems")), (0, [], ["silence"]))
+        self.assertIn("1 older problem still there", comment)
+        self.assertEqual(len(comment.splitlines()), 2)
+
+    def test_only_the_added_gap_is_new(self):
+        code, _, result = self.check(self.video("gap"), self.video("two_gaps"))
+        self.assertEqual(code, 0)  # a new warning shows up but does not fail
+        self.assertEqual(self.ids(result), ["silence"])
+        self.assertEqual(len(result["new_problems"][0]["times"]), 1)
+        self.assertAlmostEqual(result["new_problems"][0]["times"][0][0], 5, delta=0.2)
+
+    def test_different_length_is_mentioned(self):
+        code, comment, _ = self.check(self.video("good"), self.video("shorter"))
+        self.assertEqual(code, 0)
+        self.assertIn("Length changed from 0:08.0 to 0:06.0", comment)
+        self.assertIn("watch it once", comment)
+        self.assertNotIn("\u2705", comment)
+
+    def test_first_run_never_says_broke(self):
+        code, comment, result = self.check(None, self.video("black"))
+        self.assertEqual(code, 0)
+        self.assertEqual(result["status"], "first_run")
+        self.assertIn("Nothing to compare with yet", comment)
+        self.assertIn("no earlier video", comment)
+        self.assertNotIn("broke", comment)
+        self.assertTrue(result["pictures"])
+
+    def test_old_render_failed(self):
+        code, comment, _ = self.check(self.work / "nowhere.mp4", self.video("black"))
+        self.assertEqual(code, 0)
+        self.assertIn("old code did not produce a video", comment)
+
+    def test_missing_new_video(self):
+        code, comment, result = self.check(self.video("good"), self.work / "nowhere.mp4")
+        self.assertEqual((code, result["exit_code"]), (2, 2))
+        self.assertIn("no file found named 'nowhere.mp4'. Did the render fail?", comment)
+
+    def test_broken_new_video(self):
+        junk = self.work / "junk.mp4"
+        junk.write_bytes(b"this is not a video")
+        code, comment, _ = self.check(self.video("good"), junk)
+        self.assertEqual(code, 2)
+        self.assertIn("Could not check the new video", comment)
+
+    def test_wide_project(self):
+        """A wide project is judged against its own old video, not against vertical apps."""
+        def make(name, size):
+            path = self.work / name
+            subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", f"testsrc2=s={size}:r=30:d=6", "-f", "lavfi",
+                            "-i", "sine=f=300:d=6", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac",
+                            str(path)], check=True)
+            return path
+        wide, same, tall = make("w.mp4", "1920x1080"), make("w2.mp4", "1920x1080"), make("t.mp4", "1080x1920")
+        code, comment, result = self.check(wide, same)
+        self.assertEqual((code, self.ids(result)), (0, []))
+        code, comment, result = self.check(wide, tall)
+        self.assertEqual((code, self.ids(result)), (1, ["shape"]))
+        self.assertIn("from 1920x1080 to 1080x1920", comment)
+
+    def test_different_size(self):
+        small = self.work / "small.mp4"
+        subprocess.run(["ffmpeg", "-v", "error", "-nostdin", "-y", "-i", str(self.video("good")), "-vf",
+                        "scale=640:640", "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "copy", str(small)],
+                       check=True)
+        code, comment, result = self.check(self.video("good"), small)
+        self.assertEqual(code, 1)
+        self.assertEqual(self.ids(result), ["shape"])
+        self.assertIn("640x640", comment)
+
+    def test_odd_file_names(self):
+        old = self.work / "-old @team <b> [x](y) `z` | #1.mp4"
+        new = self.work / "new video's \"final\" 100% (v2).mp4"
+        shutil.copy(self.video("good"), old)
+        shutil.copy(self.video("black"), new)
+        code, comment, _ = self.check(old, new)
+        self.assertEqual(code, 1)
+        for bad in ("@team", "<b>", "[x](y)"):
+            self.assertNotIn(bad, comment)
+        self.assertIn("&#64;team", comment)
+
+    def test_picture_links(self):
+        url = "https://example.test/blob/pictures/pr-1/abc/"
+        _, comment, _ = self.check(self.video("good"), self.video("black"), "--picture-url", url)
+        self.assertIn(f"]({url}before-after-1.jpg?raw=true)", comment)
+        _, comment, _ = self.check(self.video("good"), self.video("black"), "--unlinked-pictures")
+        self.assertNotIn("![", comment)
+        self.assertIn("downloadable files", comment)
+
+
+if __name__ == "__main__":
+    unittest.main()
