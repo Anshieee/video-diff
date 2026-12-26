@@ -3,6 +3,8 @@ import re
 
 from . import __version__
 from .page import BOX_NOTE, page_text  # noqa: F401  (cli.py uses page_text from here)
+from .pictures import Moment
+from .scene_align import describe
 from .words import FIXES, clock, printable, sentence
 
 MARKER = "<!-- video-diff -->"  # .github/workflows/check.yml finds its own comment by this
@@ -72,15 +74,16 @@ def comment_text(result, old, new, pictures, picture_url="", linked=True):
         links = ["Before/after pictures are in this workflow run's downloadable files."]
     if pictures and result.get("marked"):
         links = [BOX_NOTE, "", *links]
+    more = [f"- {safe(line)}" for line in result.get("lines", [])]  # what changed, if the scenes had to be lined up
     if not problems:  # one line, and pictures if the video looks different
-        return "\n".join(lines + links).rstrip() + "\n"
+        return "\n".join(lines + (more + [""] if more else []) + links).rstrip() + "\n"
     if result["note"]:
         lines += [safe(result["note"]), ""]
     if told_twice(result):
         lines += [FIXES[p["id"]] for p in problems if p["id"] in FIXES]
     else:
         lines += [item(p) for p in problems]
-    lines += ["", *links]
+    lines += ["", *more, "", *links]
     details = plain_list("Already there before this change", result["groups"]["existing"])
     details += plain_list("Fixed by this change", result["groups"]["fixed"])
     if old:
@@ -103,11 +106,30 @@ def summary(result, old, new, pictures, page, comment):
         return [{"id": p["id"], "level": p["level"], "text": sentence(p), "fix": FIXES.get(p["id"]),
                  "times": p["stretches"] or []} for p in result["groups"][group]]
 
+    def place(moment):
+        old_at, new_at = moment.places
+        return {"at": round(moment.at, 2), "title": moment.title.capitalize(), "kind": moment.kind,
+                "old_at": None if old_at is None or not old else round(old_at, 3),
+                "new_at": None if new_at is None else round(new_at, 3)}
+
     return {"video_diff": __version__, "status": result["status"], "exit_code": result["exit_code"],
             "verdict": printable(result["verdict"]), "note": result["note"], "old": video(old), "new": video(new),
             "new_problems": problems("new"), "fixed_problems": problems("fixed"), "older_problems": problems("existing"),
-            "moments": [{"at": round(at, 2), "title": title.capitalize()} for at, title in result.get("moments", [])],
+            "moments": [place(Moment(*moment)) for moment in result.get("moments", [])],
+            "scene_alignment": alignment(result),
             "pictures": [name for name, _ in pictures], "page": page, "comment": comment}
+
+
+def alignment(result):
+    """How the scenes of two videos of different lengths go together. None if there was no need to find out, or no use."""
+    if "lines" not in result:
+        return None
+    found = result.get("alignment")
+    return {"compared": bool(found), "summary": describe(found) if found else result["lines"],
+            "changes": [{"kind": c.kind, "old_at": c.old_at, "new_at": c.new_at, "share": c.severity, "box": c.box,
+                         "old_times": c.old_span, "new_times": c.new_span} for c in found.changes] if found else [],
+            "scenes": [{"kind": s.kind, "old_times": s.old_span, "new_times": s.new_span, "starts_later": s.shift,
+                        "lasts_longer": s.longer} for s in found.scenes] if found else []}
 
 
 def plain_lines(result):
@@ -123,10 +145,12 @@ def plain_lines(result):
 
 def terminal_text(result, old, new, pictures, folder, page, comment):
     lines = [printable(headline(result)), *(f"   {line}" for line in plain_lines(result))]
+    lines += [f"   {printable(line)}." for line in result.get("lines", [])]
     if result["note"]:
         lines.append(f"   {result['note']}")
-    if result["moments"]:
-        lines.append("   Look at: " + ", ".join(f"{clock(at, True)} ({title.lower()})" for at, title in result["moments"]))
+    spots = [moment for moment in map(lambda m: Moment(*m), result["moments"]) if not moment.scene]  # the lines above have the rest
+    if spots:
+        lines.append("   Look at: " + ", ".join(f"{clock(spot.at, True)} ({spot.title.lower()})" for spot in spots))
     lines.append("")
     for name, video in (("Before", old), ("After", new)):
         if video:

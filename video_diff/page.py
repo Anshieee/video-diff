@@ -11,7 +11,8 @@ import os
 import re
 from urllib.parse import quote
 
-from .pictures import TITLES
+from . import scene_align
+from .pictures import TITLES, Moment
 from .words import FIXES, clock, printable, sentence, span
 
 BOX_NOTE = "If only a small part changed, a yellow box marks it."
@@ -23,6 +24,7 @@ LANES = 3            # markers this close together are put above each other, in 
 LANE_GAP = 2.4       # percent of the timeline
 SAME_SHAPE = 0.02    # the same limit as in compare.py
 FALLBACK_FPS = 30
+SEEK = 0.003         # scene_align gives times just before a frame, for ffmpeg. A browser needs one just after its start
 
 STYLE = """
 :root { color-scheme: dark; --bg: #0b0d11; --panel: #13161c; --raised: #1b1f27; --line: #282d38; --text: #e8ebf0;
@@ -58,7 +60,9 @@ figcaption b { color: var(--text); letter-spacing: .06em } figcaption span { ove
 .screen { position: relative; border-radius: 6px; overflow: hidden; outline: 1px solid var(--line); cursor: pointer }
 video { display: block; width: 100%; aspect-ratio: var(--ratio); background: #22262e }
 .message { position: absolute; inset: 0; display: none; place-items: center; text-align: center; padding: 16px; background: #0b0d11cc }
-.over .message, .broken .message { display: grid } #wipe { display: none }
+.over .message, .broken .message { display: grid } .message.missing { display: none; background: #22262e; z-index: 1 }
+.absent .message.missing { display: grid } figcaption .at { flex: none; font-style: normal; color: var(--info) }
+#wipe { display: none }
 .split { display: grid; justify-items: center } .split figure { grid-area: 1 / 1; touch-action: pan-y;
   width: min(100%, calc(var(--tall) * var(--ratio))) }
 .split figcaption { position: absolute; z-index: 2; top: 10px; left: 10px; margin: 0; padding: 4px 9px; border-radius: 5px;
@@ -110,15 +114,30 @@ h2 { font-size: 15px; margin: 26px 0 12px } h2 small { font-weight: 400; color: 
 SCRIPT = """
 "use strict"
 const id = name => document.getElementById(name), every = (query, action) => document.querySelectorAll(query).forEach(action)
-const { seconds, fps, spots, overlay, start } = JSON.parse(id("data").textContent)
+const { seconds, fps, spots, overlay, start, tracks = [] } = JSON.parse(id("data").textContent)
 const stage = id("stage"), bar = id("bar"), wipe = id("wipe"), videos = [...document.querySelectorAll("video")]
 const box = video => video.closest("figure"), works = () => videos.filter(v => !box(v).classList.contains("broken"))
 const clamp = (value, low, high) => Math.min(Math.max(value, low), high)
 const clock = at => { const parts = Math.round(at * 100); return Math.floor(parts / 6000) + ":" + (parts % 6000 / 100).toFixed(2).padStart(5, "0") }
 let now = start, playing = false, speed = 1, cut = 50
 
-// The longest video that plays sets the time, and the other one follows it.
-const lead = () => works().reduce((a, b) => (b.duration || 0) > (a.duration || 0) ? b : a, works()[0])
+// The time is that of the new video. If the length changed, the old one can be `shift` seconds ahead of it.
+let shift = 0, hidden = null  // `hidden` says which video does not have this scene, and from when to when
+const isOld = video => box(video).classList.contains("before")
+const place = video => isOld(video) ? now + shift : now
+const early = video => place(video) < -0.001  // the other video has a new scene before this one starts
+const shiftAt = at => { const track = tracks.find(t => at < t[0]) || tracks[tracks.length - 1]; return track ? track[1] : 0 }
+function aim(at, spot) {
+  now = at
+  shift = spot && spot.shift !== undefined ? spot.shift : spot ? 0 : shiftAt(at)
+  hidden = spot && spot.missing || null
+}
+if (spots.length) aim(start, spots[0])
+else aim(start)
+
+// The video that plays longest sets the time, and the other one follows it.
+const end = video => (video.duration || 0) - (isOld(video) ? shift : 0)
+const lead = () => works().filter(v => !early(v)).reduce((a, b) => !a || end(b) > end(a) ? b : a, undefined)
 const last = Math.max(Math.round(seconds * fps) - 1, 0)
 const frame = () => Math.min(Math.floor(now * fps + 0.02), last)  // the small extra stops 2.9999 from counting as frame 2
 
@@ -130,7 +149,13 @@ function paint() {
   bar.setAttribute("aria-valuenow", now.toFixed(2))
   bar.setAttribute("aria-valuetext", clock(now))
   id("play").textContent = playing ? "Pause" : "Play"
-  videos.forEach(v => box(v).classList.toggle("over", now > Math.min(v.duration, +v.dataset.ends) + 0.05))
+  videos.forEach(v => {
+    const gone = hidden && hidden.side === (isOld(v) ? "before" : "after") && now >= hidden.from - 0.02 && now < hidden.to - 0.02
+    box(v).classList.toggle("over", place(v) > Math.min(v.duration, +v.dataset.ends) + 0.05)
+    box(v).classList.toggle("absent", !!gone || early(v))
+    const at = box(v).querySelector(".at")
+    if (at) at.textContent = gone || early(v) ? "" : clock(Math.min(place(v), v.duration || place(v)))
+  })
   const on = new Set(spots.flatMap((s, n) => now >= s.start - 0.02 && now <= s.end + 0.02 ? [String(n)] : []))
   every("[data-spot]", e => e.classList.toggle("on", on.has(e.dataset.spot)))
   every(".card", e => e.classList.toggle("on", !!e.querySelector(".on")))
@@ -138,7 +163,7 @@ function paint() {
 
 // A browser drops seeks that come too fast, so wait for one to finish and then go to the latest place.
 function seek(video) {
-  const at = Math.min(now + 0.0005, video.duration || now)  // a hair past the edge, or it can show the frame before
+  const at = clamp(place(video) + 0.0005, 0, video.duration || Infinity)  // a hair past the edge, or it can show the frame before
   if (video.seeking && video.asked !== undefined) return void (video.next = at)
   video.asked = at
   video.next = undefined
@@ -150,6 +175,16 @@ function go(at, keep = false) {
   videos.forEach(seek)
   paint()
 }
+function visit(spot) {
+  pause()
+  aim(spot.at, spot)
+  videos.forEach(seek)
+  paint()
+}
+function scrub(at) {
+  aim(clamp(at, 0, seconds))
+  go(now)
+}
 function pause() {
   const moved = playing
   playing = false
@@ -160,18 +195,19 @@ function pause() {
 function play() {
   if (!works().length) return
   playing = true
-  if (now >= Math.min(seconds, lead().duration || seconds) - Math.max(1.5 / fps, 0.05)) { now = 0; videos.forEach(seek) }
+  if (!lead() || now >= Math.min(seconds, end(lead()) || seconds) - Math.max(1.5 / fps, 0.05)) { aim(0); videos.forEach(seek) }
   tick()
 }
 function tick() {
   if (!playing) return
   const first = lead()
   if (!first) return pause()
-  if (!first.seeking) now = first.currentTime
+  if (!first.seeking) now = first.currentTime - (isOld(first) ? shift : 0)
   if (first.ended && !first.seeking) return pause()
   for (const v of works()) {
-    if (v.paused && !v.seeking && now < v.duration - 0.05) v.play().catch(() => { if (v === lead() && playing && v.paused) pause() })
-    const behind = now - v.currentTime
+    if (early(v)) { v.pause(); continue }
+    if (v.paused && !v.seeking && place(v) < v.duration - 0.05) v.play().catch(() => { if (v === lead() && playing && v.paused) pause() })
+    const behind = place(v) - v.currentTime
     if (v === first || v.seeking || v.ended || first.seeking) v.playbackRate = speed
     else if (Math.abs(behind) > 0.3) seek(v)
     else v.playbackRate = speed * (Math.abs(behind) > 0.02 ? 1 + clamp(behind, -0.1, 0.1) : 1)  // catch up without a jump
@@ -233,7 +269,7 @@ function drag(element, wanted, move, begin = () => {}, end = () => {}) {
 }
 const across = (element, event) => { const at = element.getBoundingClientRect(); return (event.clientX - at.left) / at.width }
 let resume = false
-drag(bar, () => true, event => go(across(bar, event) * seconds), () => { resume = playing }, () => { if (resume) play() })
+drag(bar, () => true, event => scrub(across(bar, event) * seconds), () => { resume = playing }, () => { if (resume) play() })
 if (overlay) {
   const top = wipe.closest("figure")
   drag(top, () => stage.classList.contains("split"), event => setCut(across(top, event) * 100))
@@ -248,7 +284,8 @@ document.addEventListener("click", event => {
   else if (hit("[data-speed]")) setSpeed(+button.dataset.speed)
   else if (hit("[data-view]")) setView(button.dataset.view === "split")
   else if (hit("[data-at]") && !String(getSelection())) {
-    go(+hit("[data-at]").dataset.at)
+    const wanted = hit("[data-at]").dataset
+    visit(wanted.jump ? spots[+wanted.jump] : { at: +wanted.at })
     if (hit(".card")) id("player").scrollIntoView({ block: "nearest",
       behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" })
   }
@@ -263,7 +300,7 @@ document.addEventListener("keydown", event => {
   else if (key === " " && !event.target.closest("button")) { if (!event.repeat) toggle() }
   else if (key === "m" && !event.repeat) setSound(!isOn())
   else if (key === "v" && !event.repeat) setView(!stage.classList.contains("split"))
-  else if (/^[1-9]$/.test(key)) { const spot = spots.find(s => s.key === +key); if (spot) go(spot.at) }
+  else if (/^[1-9]$/.test(key)) { const spot = spots.find(s => s.key === +key); if (spot) visit(spot) }
   else return
   event.preventDefault()
 })
@@ -295,7 +332,7 @@ frame-src 'none'; base-uri 'none'; form-action 'none'">
 <p class="keys"><span><kbd>Space</kbd> play</span><span><kbd>&#8592;</kbd> <kbd>&#8594;</kbd> one frame</span>\
 <span><kbd>Shift</kbd> + <kbd>&#8592;</kbd> <kbd>&#8594;</kbd> one second</span>{{KEYS}}</p>
 </div></section>
-{{CARDS}}{{OTHERS}}</main><footer></footer>
+{{CARDS}}{{TIMING}}{{OTHERS}}</main><footer></footer>
 <script type="application/json" id="data">{{DATA}}</script>
 <script>{{SCRIPT}}</script></body></html>
 """
@@ -323,18 +360,19 @@ def link_to(path, folder):
 
 def find_cards(result, new, pictures):
     """One card per new problem, then one per other moment worth a look. Each has the spots on the timeline it is about."""
-    moments = list(result.get("moments", []))
+    moments = [Moment(*moment) for moment in result.get("moments", [])]
+    fps = new.get("fps") or FALLBACK_FPS
 
-    def spot(at, title="", start=None, end=None, label=""):
-        """`title` is the moment's title, if there is a moment. That is how its picture is found."""
-        ending = f"at {clock(at, True)}: {title.lower()}"
-        image = next(((name, text) for name, text in pictures if title and text.endswith(ending)), None)
+    def spot(moment, start=None, end=None, label=""):
+        """The moment's title and time are how its picture is found."""
+        at = moment.at
+        image = next(((name, text) for name, text in pictures if moment.title and text.endswith(moment.ending)), None)
         return {"at": at, "start": at - 0.25 if start is None else start, "end": at + 0.25 if end is None else end,
                 "label": label or clock(at, True), "picture": image, "whole": False}
 
     def take(title):
         """Use up the first moment with this title, or return None."""
-        found = next((moment for moment in moments if moment[1] == title), None)
+        found = next((moment for moment in moments if moment.title == title), None)
         if found:
             moments.remove(found)
         return found
@@ -343,23 +381,65 @@ def find_cards(result, new, pictures):
     for problem in result["groups"]["new"]:
         name, spots = TITLES.get(problem["id"], ""), []
         for start, end in problem["stretches"] or []:
-            at, title = take(f"{name} {span(start, end, ' - ')}") or ((start + end) / 2, "")
-            spots.append(spot(at, title, start, end, f"{clock(start, True)} - {clock(end, True)}"))
+            moment = take(f"{name} {span(start, end, ' - ')}") or Moment((start + end) / 2, "")
+            spots.append(spot(moment, start, end, f"{clock(start, True)} - {clock(end, True)}"))
         while not problem["stretches"] and name:
             found = take(name)
             if not found:
                 break
-            spots.append(spot(*found))
+            spots.append(spot(found))
         if not spots:  # it is about the whole file, so there is no better place than the start
-            spots = [{**spot(0.0, "", 0.0, new["seconds"], "Whole video"), "whole": True}]
+            spots = [{**spot(Moment(0.0, ""), 0.0, new["seconds"], "Whole video"), "whole": True}]
         text = sentence(problem)
         cards.append({"level": problem["level"], "title": text[0].upper() + text[1:], "text": "",
                       "fix": FIXES.get(problem["id"], ""), "spots": spots})
-    for at, title in moments:
-        cards.append({"level": "INFO", "title": title.capitalize(), "spots": [spot(at, title)],
-                      "text": "The picture looks different here." + (f" {BOX_NOTE}" if result.get("marked") else ""),
+    for moment in moments:
+        text, note = "The picture looks different here.", result.get("marked")
+        place = spot(moment)
+        if moment.scene:
+            text, note = f"{scene_align.sentence(moment.scene)}.", moment.scene.outline
+            place = {**place, **two_places(moment, result["alignment"], fps)}
+        cards.append({"level": "INFO", "title": moment.title.capitalize(), "spots": [place],
+                      "text": text + (f" {BOX_NOTE}" if note else ""),
                       "fix": "If you meant to change this, there is nothing to do."})
     return cards
+
+
+def whole_frames(seconds, fps):
+    """Times are rounded, which could be just enough to show the frame before. So round them to a whole number of frames."""
+    whole = round(seconds * fps) / fps
+    return round(whole if abs(whole - seconds) < SEEK else seconds, 6)
+
+
+def two_places(moment, found, fps):
+    """Where to go in each video, for a moment that is not at the same time in both.
+
+    shift (float): how many seconds ahead of the new video the old one is played from there.
+    missing (dict | None): the video without this scene, and from when to when that is so.
+    """
+    scene = moment.scene
+    old_at, new_at = moment.places
+    at, missing = round(moment.at + SEEK, 3), None
+    if new_at is None:
+        start, end = scene.old_span
+        at, shift = moment.at, round(old_at + SEEK - moment.at, 6)
+        label = f"{clock(old_at, True)}, only before"
+        missing = {"side": "after", "from": round(start - shift, 3), "to": round(end - shift, 3)}
+    elif old_at is None:
+        start, end = scene.new_span
+        # Play the old video so that both are in step again once this scene is over.
+        shift = next((ahead for ends, ahead in tracks_of(found, fps) if ends > end), 0.0)
+        label = f"{clock(new_at, True)}, only after"
+        missing = {"side": "before", "from": start, "to": end}
+    else:
+        shift = whole_frames(old_at - new_at, fps)
+        label = f"{clock(old_at, True)} \u2192 {clock(new_at, True)}"
+    return {"at": at, "label": label, "shift": shift, "missing": missing, "old_at": old_at, "new_at": new_at}
+
+
+def tracks_of(found, fps):
+    """[[end of the scene in the new video, how far ahead the old one is], ...], for the scenes that both have."""
+    return [[scene.new_span[1], whole_frames(-scene.shift, fps)] for scene in found.scenes if scene.old_span and scene.new_span]
 
 
 def number_spots(cards, seconds):
@@ -417,7 +497,8 @@ def facts_html(old, new):
             + fact("Loudness", was_text, now_text, f"{louder:+.1f} LU" if louder else ""))
 
 
-def videos_html(sides, folder, overlay):
+def videos_html(sides, folder, overlay, moved):
+    """`moved` is True if the length changed and the scenes were lined up, so each video can be at its own time."""
     parts = []
     for name, video in sides:
         wipe = ('<div id="wipe" role="slider" tabindex="0" aria-label="Divider between before and after" aria-valuemin="0" '
@@ -426,18 +507,29 @@ def videos_html(sides, folder, overlay):
         duration = next((check["data"] for check in video.get("checks", []) if check["id"] == "duration"), {})
         stops = duration.get("picture_stops")  # a cut-off file still claims its full length
         ends = video["seconds"] if stops is None else stops
+        own_time = '<i class="at"></i>' if moved else ""
+        not_here = '<div class="message missing">Not in this version</div>' if moved else ""
         parts.append(
             f'<figure class="{name.lower()}" style="--ratio:{video["ratio"]:.4f}"><figcaption><b>{name.upper()}</b>'
-            f'<span title="{file}">{file}</span></figcaption><div class="screen"><video muted playsinline preload="auto" '
+            f'<span title="{file}">{file}</span>{own_time}</figcaption><div class="screen"><video muted playsinline preload="auto" '
             f'data-ends="{ends:.2f}" src="{html.escape(link_to(video["path"], folder))}"></video>'
-            f'<div class="message">{"Ended" if stops is None else "The picture stops"} at {clock(ends, True)}</div></div>{wipe}</figure>')
+            f'<div class="message">{"Ended" if stops is None else "The picture stops"} at {clock(ends, True)}</div>{not_here}</div>'
+            f'{wipe}</figure>')
     return "".join(parts)
+
+
+def place_html(s):
+    """Where a click on this goes. A spot at two times also says which one, so the script can look up the rest."""
+    if "shift" not in s:
+        return f'data-at="{s["at"]:.2f}"'
+    times = "".join(f' data-{name}-at="{at:.3f}"' for name, at in (("old", s["old_at"]), ("new", s["new_at"])) if at is not None)
+    return f'data-at="{s["at"]:.3f}" data-jump="{s["number"]}"{times}'
 
 
 def pins_html(spots):
     return "".join(
         f'<button class="pin {LEVELS[s["level"]]}{"" if s["key"] else " small"}" tabindex="-1" data-spot="{s["number"]}" '
-        f'data-at="{s["at"]:.2f}" style="left:{s["left"]:.2f}%;--lane:{s["lane"]}" '
+        f'{place_html(s)} style="left:{s["left"]:.2f}%;--lane:{s["lane"]}" '
         f'title="{escape(s["label"])}: {escape(s["title"])}">{s["key"] or ""}</button>' for s in spots)
 
 
@@ -460,19 +552,27 @@ def cards_html(cards, spots):
     parts, left = [], iter(spots)
     for card in cards:
         mine = [next(left) for _ in card["spots"]]
-        shots = "".join(f'<button class="shot" data-at="{s["at"]:.2f}"><img src="{html.escape(quote(s["picture"][0]))}" '
+        shots = "".join(f'<button class="shot" {place_html(s)}><img src="{html.escape(quote(s["picture"][0]))}" '
                         f'alt="{escape(s["picture"][1])}"></button>' for s in mine if s["picture"])
-        chips = "".join(f'<button class="chip" data-spot="{s["number"]}" data-at="{s["at"]:.2f}">'
+        chips = "".join(f'<button class="chip" data-spot="{s["number"]}" {place_html(s)}>'
                         + (f'<kbd>{s["key"]}</kbd> ' if s["key"] else "") + f'{escape(s["label"])}</button>' for s in mine)
         fix = f'<p><b>{"Try" if card["level"] != "INFO" else "Next"}:</b> {escape(card["fix"])}</p>' if card["fix"] else ""
         parts.append(
-            f'<article class="card {LEVELS[card["level"]]}{" many" if shots.count("<img") > 1 else ""}" data-at="{mine[0]["at"]:.2f}">'
+            f'<article class="card {LEVELS[card["level"]]}{" many" if shots.count("<img") > 1 else ""}" {place_html(mine[0])}>'
             + (f'<div class="shots">{shots}</div>' if shots else "")
             + f'<div class="words"><span class="tag">{"CHANGE" if card["level"] == "INFO" else card["level"]}</span>'
               f'<h3>{escape(card["title"])}</h3>' + (f'<p>{escape(card["text"])}</p>' if card["text"] else "")
             + f'{fix}<div class="chips">{chips}</div></div></article>')
     return (f'<h2>Flagged moments <small>{len(spots)}</small></h2>'
             f'<div class="cards">{"".join(parts)}</div>')
+
+
+def timing_html(found):
+    lines = scene_align.timings(found) if found else []
+    if not lines:
+        return ""
+    items = "".join(f"<li>{escape(line)}</li>" for line in lines)
+    return f"<h2>Timing <small>{len(lines)}</small></h2><ul>{items}</ul>"
 
 
 def others_html(groups):
@@ -490,6 +590,7 @@ def page_text(result, old, new, pictures, folder):
     seconds = max(video["seconds"] for _, video in sides)
     fps = new.get("fps") or FALLBACK_FPS
     overlay = bool(old) and abs(old["ratio"] / new["ratio"] - 1) <= SAME_SHAPE
+    found = result.get("alignment")
     cards = find_cards(result, new, pictures)
     spots = number_spots(cards, seconds)
     pill, tone = PILLS[result["status"]]
@@ -504,20 +605,24 @@ def page_text(result, old, new, pictures, folder):
                  f'</button><button data-view="split" aria-pressed="false"{why}>Split <kbd>V</kbd></button></span>')
         source = ('<select id="source" aria-label="Which sound to play"><option value="after">After sound</option>'
                   '<option value="before">Before sound</option></select>')
+    data = {  # open on the worst moment, so the first thing you see is what went wrong
+        "seconds": seconds, "fps": fps, "overlay": overlay, "start": round(spots[0]["at"], 3) if spots else 0,
+        "spots": [{"at": round(s["at"], 2), "start": round(s["start"], 2), "end": round(s["end"], 2), "key": s["key"],
+                   "level": s["level"], "title": printable(s["title"]),
+                   **{name: s[name] for name in ("at", "shift", "missing", "old_at", "new_at") if "shift" in s}} for s in spots]}
+    if found:
+        data["tracks"] = tracks_of(found, fps)
     parts = {
         "HASH": base64.b64encode(hashlib.sha256(SCRIPT.encode()).digest()).decode(), "STYLE": STYLE, "SCRIPT": SCRIPT,
         "TITLE": f"{pill}: {escape(new['path'].name)}", "PILL": pill, "TONE": tone, "VERDICT": escape(result["verdict"]),
         "NOTE": f'<p class="quiet">{escape(result["note"])}</p>' if result.get("note") else "",
         "FACTS": facts_html(old, new), "WIDE": " wide" if new["ratio"] > 1 else "",
-        "VIDEOS": videos_html(sides, folder, overlay), "LANES": str(max((s["lane"] for s in spots), default=-1) + 1),
+        "VIDEOS": videos_html(sides, folder, overlay, bool(found)), "LANES": str(max((s["lane"] for s in spots), default=-1) + 1),
         "PINS": pins_html(spots), "BANDS": bands_html(spots, sides, seconds), "SECONDS": f"{seconds:.2f}",
         "SOURCE": source, "VIEWS": views, "KEYS": hints,
         "SPEEDS": "".join(f'<button data-speed="{s}" aria-pressed="{str(s == 1).lower()}">{s}x</button>'
                           for s in (0.25, 0.5, 1, 1.5, 2)),
-        "CARDS": cards_html(cards, spots), "OTHERS": others_html(result["groups"]),
-        "DATA": script_json({  # open on the worst moment, so the first thing you see is what went wrong
-            "seconds": seconds, "fps": fps, "overlay": overlay, "start": round(spots[0]["at"], 2) if spots else 0,
-            "spots": [{"at": round(s["at"], 2), "start": round(s["start"], 2), "end": round(s["end"], 2), "key": s["key"],
-                       "level": s["level"], "title": printable(s["title"])} for s in spots]}),
+        "CARDS": cards_html(cards, spots), "TIMING": timing_html(found), "OTHERS": others_html(result["groups"]),
+        "DATA": script_json(data),
     }
     return re.sub(r"\{\{([A-Z]+)\}\}", lambda found: parts[found[1]], PAGE)  # one pass, so a file name is never filled in

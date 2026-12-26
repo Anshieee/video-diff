@@ -1,5 +1,6 @@
 """Sort the problems of two videos into new, fixed and already there, and give a verdict."""
 from .measure import DARK_EDGES, lit, nearly_still, overlap
+from .scene_align import describe
 from .words import clock, plural, sentence
 
 SHIFT = 0.5          # stretches this alike in length may be the same one, moved
@@ -66,12 +67,14 @@ def compare(old, new):
     if new["seconds"] < TOO_SHORT <= old["seconds"]:
         after["too_short"] = {"id": "too_short", "level": "FAIL", "stretches": None,
                               "text": f"the video is only {new['seconds']:g}s long, it was {old['seconds']:g}s"}
-    before.pop("almost_black", None)
+    moved = other_length(old, new)
+    was_dark = before.pop("almost_black", {"stretches": []})["stretches"]
     if "almost_black" in after:  # a dark title card is fine, so only count parts where most of the picture went missing
         left = [s for s in after["almost_black"]["stretches"] if lit(new, s) < WENT_DARK * lit(old, s)]
+        if moved:  # the same card may just be somewhere else now
+            left, _ = match_stretches(was_dark, left, moved)
         after = {**after, "almost_black": dict(after["almost_black"], stretches=left)} if left else {
             key: value for key, value in after.items() if key != "almost_black"}
-    moved = other_length(old, new)
     skipped = set()  # things that could not be measured in the new video, so they are never "fixed"
     if "no_audio" in after:
         skipped |= {"silence", "quiet", "clipping"}
@@ -138,10 +141,9 @@ def judge(old, new, note=""):
         status = "fail" if groups["new"][0]["level"] == "FAIL" else "warn"  # failures come first
         lead = "This change broke the video" if status == "fail" else "Worth a look"
         verdict = f"{lead}: {sentence(groups['new'][0])}{tail}."
-    elif other_length(old, new):  # biggest_changes() cannot line these up
+    elif other_length(old, new):  # scenes_compared() has more to say if the scenes can be lined up
         status = "changed"
-        verdict = ("The video is a different length, so there are no before/after pictures. No problem was "
-                   f"found automatically, so watch it once. {notes}")
+        verdict = f"The video is a different length. No problem was found automatically, so watch it once. {notes}"
     return {"status": status, "exit_code": 1 if status == "fail" else 0, "verdict": verdict.strip(), "note": "",
             "groups": groups}
 
@@ -155,6 +157,31 @@ def looks_different(result, old, new, times, pictures):
     verdict = (f"The video looks different. No problem was found automatically, so {look}. "
                f"{extra_notes(result['groups'], old, new)}").strip()
     return {**result, "status": "changed", "verdict": verdict}
+
+
+def scenes_compared(result, old, new, found, pictures, longest):
+    """The same for a video whose length changed. `found` is what align_videos() found, in the first `longest` seconds."""
+    lines = describe(found)
+    if max(old["seconds"], new["seconds"]) > longest:
+        lines.append(f"Only the first {longest // 60} minutes were compared")
+    look = f"check the {'picture' if pictures == 1 else 'pictures'} and " if pictures else ""
+    result = {**result, "alignment": found, "lines": lines}
+    if result["groups"]["new"]:
+        more = f" The picture changed too, so {look}watch it once." if found.changes else ""
+        return {**result, "verdict": result["verdict"] + more}
+    kinds = [scene.kind for scene in found.scenes]
+    counts = [plural(kinds.count(kind), f"{kind} scene") for kind in ("added", "removed", "changed") if kind in kinds]
+    lead = f"The video looks different: {', '.join(counts)}" if counts else "Timing only: no scene looks different"
+    if len(lines) == 1:  # then it fits in the verdict
+        lead, result["lines"] = lines[0], []
+    verdict = f"{lead}. No problem was found automatically, so {look}watch it once. {extra_notes(result['groups'], old, new)}"
+    return {**result, "status": "changed", "verdict": verdict.strip()}
+
+
+def could_not_line_up(result, why):
+    """Say that the scenes were not compared, so nobody takes silence for "nothing changed"."""
+    return {**result, "lines": [f"The length changed and the scenes could not be lined up, so there are no pictures of what "
+                                f"changed: {why.rstrip('.')}"]}
 
 
 def could_not_check(reason):

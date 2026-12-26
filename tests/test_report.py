@@ -12,7 +12,7 @@ from urllib.parse import unquote
 
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
-from video_diff import checker, compare, page, report  # noqa: E402
+from video_diff import checker, compare, page, pictures, report, scene_align  # noqa: E402
 
 FOLDER = Path("/work/out").resolve()
 HOSTILE = ('"><script>alert(1)</script>.mp4', "'><img src=x onerror=alert(1)>.mp4", "</title></style><svg onload=alert(1)>.mp4",
@@ -225,6 +225,47 @@ class Player(unittest.TestCase):
         self.assertIn("The picture stops at 0:05.5", found.words)
 
 
+def lined_up(name="new.mp4"):
+    """A page for a video that got a 2 second intro, a change in its second scene, and lost its last scene."""
+    scenes = [scene_align.Scene(*parts) for parts in (("added", None, (0.0, 2.0)), ("changed", (0.0, 7.0), (2.0, 9.0)),
+                                                      ("removed", (7.0, 10.0), None))]
+    moments = [scene_align.Moment("added", None, 0.998, 1.0, None, False, None, (0.0, 2.0), 0.0),
+               scene_align.Moment("changed", 4.031, 6.031, 0.01, (0.1, 0.1, 0.2, 0.2), True, (0.0, 7.0), (2.0, 9.0), 6.031),
+               scene_align.Moment("removed", 8.498, None, 1.0, None, False, (7.0, 10.0), None, 9.0)]
+    found = scene_align.Alignment(moments, moments, scenes, 10.0, 9.0, "")
+    old, new = {**video(), "path": AnyName(name)}, {**video(seconds=9.0), "path": AnyName(name)}
+    spots = pictures.scene_moments(found)
+    images = [(f"before-after-{n}.jpg", spot.caption(True)) for n, spot in enumerate(spots, 1)]
+    result = compare.scenes_compared({**compare.judge(old, new), "moments": spots, "marked": True}, old, new, found, 3, 1200)
+    return Page(report.page_text(result, old, new, images, FOLDER))
+
+
+class LengthChanged(unittest.TestCase):
+    def test_each_video_goes_to_its_own_time(self):
+        found = lined_up()
+        for name in ("pin", "chip", "shot", "card"):
+            self.assertEqual([(a.get("data-old-at"), a.get("data-new-at"), a["data-jump"]) for a in found.having(name)],
+                             [(None, "0.998", "0"), ("4.031", "6.031", "1"), ("8.498", None, "2")], name)
+        added, changed, removed = found.data["spots"]
+        self.assertEqual([spot["missing"] and spot["missing"]["side"] for spot in (added, changed, removed)], ["before", None, "after"])
+        self.assertEqual((added["shift"], changed["shift"]), (-2, -2))
+        self.assertAlmostEqual(removed["at"] + removed["shift"], 8.498, delta=0.004)
+        self.assertEqual(found.data["tracks"], [[9.0, -2.0]])
+        self.assertEqual(found.data["start"], added["at"])
+        self.assertEqual(len(found.having("missing")), 2)
+        for words in ("0:04.0 \u2192 0:06.0", "0:01.0, only after", "0:08.5, only before"):
+            self.assertIn(words, found.words)
+
+    def test_the_box_is_only_explained_where_there_is_one(self):
+        self.assertEqual(lined_up().words.count(page.BOX_NOTE), 1)
+
+    def test_the_script_knows_what_the_page_gives_it(self):
+        for word in ("tracks", "wanted.jump", "spot.shift", "spot.missing", "hidden.side", "hidden.from", "hidden.to"):
+            self.assertIn(word, page.SCRIPT)
+        self.assertNotIn("data-jump", black().text.replace(page.SCRIPT, ""))
+        self.assertNotIn("tracks", black().data)
+
+
 class Safety(unittest.TestCase):
     def assert_harmless(self, found, normal):
         self.assertEqual([tag for tag, _ in found.tags], [tag for tag, _ in normal.tags], "an element was added or lost")
@@ -243,6 +284,11 @@ class Safety(unittest.TestCase):
                 sources = [a["src"] for tag, a in found.tags if tag == "video"]
                 self.assertEqual([unquote(source) for source in sources], [os.path.relpath(AnyName(name), FOLDER)] * 2)
                 self.assertIn(report.printable(name), found.words)
+
+    def test_hostile_file_names_when_the_length_changed(self):
+        for name in HOSTILE:
+            with self.subTest(name):
+                self.assert_harmless(lined_up(name), lined_up("a.mp4"))
 
     def test_hostile_messages(self):
         for text in HOSTILE:

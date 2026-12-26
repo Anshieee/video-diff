@@ -1,10 +1,13 @@
 """Pick the moments worth looking at, and draw before/after pictures of them with nothing but ffmpeg."""
+import math
 import re
 import tempfile
 from pathlib import Path
+from typing import NamedTuple, Optional
 
 from .compare import other_length, size_of
 from .decode import BLOCKS, GRAY, THUMB_SIZE, THUMBS, play
+from .scene_align import Moment as SceneMoment
 from .tools import LOCAL_AND_PIPE, LOCAL_ONLY, NUMBER, helpers, run
 from .words import clock, span
 
@@ -35,6 +38,52 @@ FONT = {  # 5x7 letters, so labels work even when ffmpeg was built without text 
     "6": "0608101E11110E", "7": "1F010204080808", "8": "0E11110E11110E", "9": "0E11110F01020C",
     ":": "000C0C000C0C00", ".": "00000000000C0C", "-": "0000001F000000", " ": "00000000000000",
 }
+
+
+SCENE_TITLES = {"changed": "CHANGED SCENE", "added": "ADDED SCENE", "removed": "REMOVED SCENE"}
+
+
+class Moment(NamedTuple):
+    """One moment to look at.
+
+    at (float): seconds into the new video. For a removed scene, that is where it is missing.
+    title, level (str): what to call it, and "FAIL", "WARN" or "INFO".
+    scene (scene_align.Moment | None): where to look in each video, if the length changed. Else it is `at` in both.
+    """
+    at: float
+    title: str
+    level: str = "INFO"
+    scene: Optional[SceneMoment] = None
+
+    @property
+    def places(self):
+        """Seconds into the old and the new video. None for a video that does not have this scene."""
+        return (self.scene.old_at, self.scene.new_at) if self.scene else (self.at, self.at)
+
+    @property
+    def kind(self):
+        return self.scene.kind if self.scene else "changed" if self.level == "INFO" else "problem"
+
+    @property
+    def ending(self):
+        """How the caption of its picture ends."""
+        old_at, new_at = self.places
+        return f"at {clock(old_at if new_at is None else new_at, True)}: {self.title.lower()}"
+
+    def caption(self, has_old):
+        old_at, new_at = self.places
+        if not self.scene:
+            return f"{'Before and after' if has_old else 'New video'} {self.ending}"
+        return f"Before at {clock(old_at, True)}, after {self.ending}" if None not in self.places else (
+            f"{'Before' if new_at is None else 'After'} {self.ending}")
+
+
+def scene_moments(found):
+    """Turn what align_videos() picked into moments."""
+    count = len(found.moments)
+    return [Moment(scene.place if scene.new_at is None else scene.new_at,
+                   SCENE_TITLES[scene.kind] + (f" - {number} OF {count}" if count > 1 else ""), scene=scene)
+            for number, scene in enumerate(found.moments, 1)]
 
 
 class Canvas:
@@ -71,7 +120,7 @@ def panel_size(video):
 
 def grab(video, at, *sizes):
     """Return one frame as RGB bytes in each of these sizes. Each is None if the video has no frame there."""
-    if video is None or at > video["seconds"]:
+    if video is None or at is None or at > video["seconds"]:
         return [None] * len(sizes)
     jobs = [("0:V:0", f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
                       f"pad={width}:{height}:-1:-1:color=0x808080,format=rgb24",
@@ -81,11 +130,14 @@ def grab(video, at, *sizes):
     return [frame if len(frame) == width * height * 3 else None for frame, (width, height) in zip(frames, sizes)]
 
 
-def grab_both(old, new, times, *sizes):
-    """Return {time: [old pictures, new pictures]}, with a picture for each size. They are all read at the same time."""
+def grab_both(old, new, places, *sizes):
+    """Return {(old time, new time): [old pictures, new pictures]}, with a picture for each size.
+
+    `places` are those pairs of times. All pictures are read at the same time.
+    """
     with helpers(READ_AT_ONCE) as pool:
-        waiting = {at: [pool.submit(grab, video, at, *sizes) for video in (old, new)] for at in times}
-        return {at: [job.result() for job in jobs] for at, jobs in waiting.items()}
+        waiting = {place: [pool.submit(grab, video, at, *sizes) for video, at in zip((old, new), place)] for place in places}
+        return {place: [job.result() for job in jobs] for place, jobs in waiting.items()}
 
 
 def changed_box(before, after, width, height):
@@ -100,6 +152,14 @@ def changed_box(before, after, width, height):
     return (left, top, right, bottom) if (right - left) * (bottom - top) < MARK_UP_TO * width * height else None
 
 
+def scaled_box(box, ratio, width, height):
+    """Turn a box in shares of the picture into (left, top, right, bottom) on a panel, where grab() centres the picture."""
+    wide, high = min(width, height * ratio), min(height, width / ratio)
+    left, top = (width - wide) / 2, (height - high) / 2
+    return (math.floor(left + box[0] * wide), math.floor(top + box[1] * high),
+            math.ceil(left + box[2] * wide), math.ceil(top + box[3] * high))
+
+
 def outline(canvas, x, y, size, box):
     """Draw a yellow line with a dark edge just outside the box, so it does not hide what is inside."""
     left, top, right, bottom = box
@@ -110,30 +170,35 @@ def outline(canvas, x, y, size, box):
             canvas.fill(x + part[0], y + part[1], part[2], part[3], color)
 
 
-def picture(target, old, new, at, title, level, frames, work):
+def picture(target, old, new, moment, frames, work):
     """Save one labelled before/after JPEG (only the new side when there is nothing to compare with).
 
-    `frames` is what grab_both() found at this moment.
+    `frames` is what grab_both() found at this moment's places.
     Returns None if that did not work, else whether the changed part is outlined.
     """
-    sides = [("AFTER" if old else "NEW", new)]
+    title, scene = moment.title, moment.scene
+    sides = [("AFTER" if old else "NEW", new, moment.places[1])]
     if old:
-        sides.insert(0, ("BEFORE", old))
+        sides.insert(0, ("BEFORE", old, moment.places[0]))
     width, height = panel_size(new)
     stacked = width > height  # wide videos go one above the other, so they stay big enough to see
     gap, top, label_height = 16, 52, 60
     across, down = (1, len(sides)) if stacked else (len(sides), 1)
     canvas = Canvas(max(across * (width + gap) + gap, 380), top + down * (label_height + height) + gap, (32, 34, 38))
-    canvas.fill(0, 0, canvas.width, 52, {"FAIL": (176, 32, 32), "WARN": (150, 96, 0)}.get(level, (60, 84, 120)))
+    canvas.fill(0, 0, canvas.width, 52, {"FAIL": (176, 32, 32), "WARN": (150, 96, 0)}.get(moment.level, (60, 84, 120)))
     scale = max(1, min(3, (canvas.width - 16) // (len(title) * 6)))
     canvas.text(canvas.width // 2, 26 - 7 * scale // 2, title, scale)
     letters = min(4, (width - 8) // (13 * 6)) or 1
     frames = [frame for frame, in frames[-len(sides):]]
-    box = changed_box(*frames, width, height) if level == "INFO" and None not in frames else None
-    for number, (label, video) in enumerate(sides):
+    box = None
+    if scene:
+        box = scaled_box(scene.box, new["ratio"], width, height) if scene.outline and scene.box else None
+    elif moment.level == "INFO" and None not in frames:
+        box = changed_box(*frames, width, height)
+    for number, (label, video, at) in enumerate(sides):
         x = gap if stacked else (canvas.width - across * (width + gap) + gap) // 2 + number * (width + gap)
         y = top + label_height + (number * (label_height + height) if stacked else 0)
-        canvas.text(x + width // 2, y - 40, f"{label}  {clock(at, tenths=True)}", letters)
+        canvas.text(x + width // 2, y - 40, label if at is None else f"{label}  {clock(at, tenths=True)}", letters)
         canvas.fill(x - 2, y - 2, width + 4, height + 4, (120, 124, 132))
         if frames[number]:
             canvas.paste(x, y, width, height, frames[number])
@@ -141,7 +206,8 @@ def picture(target, old, new, at, title, level, frames, work):
                 outline(canvas, x, y, (width, height), box)
         else:
             canvas.fill(x, y, width, height, (58, 60, 66))
-            canvas.text(x + width // 2, y + height // 2 - 10, "VIDEO HAS ENDED" if video and at > video["seconds"] else "NO PICTURE", min(3, letters))
+            why = "NOT IN THIS VERSION" if at is None else "VIDEO HAS ENDED" if at > video["seconds"] else "NO PICTURE"
+            canvas.text(x + width // 2, y + height // 2 - 10, why, max(1, min(3, letters, (width - 8) // (len(why) * 6))))
     source = work / "picture.ppm"
     source.write_bytes(f"P6\n{canvas.width} {canvas.height}\n255\n".encode() + bytes(canvas.pixels))
     run(["ffmpeg", "-v", "error", "-nostdin", "-y", "-i", str(source), "-frames:v", "1", "-q:v", "5",
@@ -175,7 +241,7 @@ def biggest_changes(old, new, frames=None):
     """Return up to MAX_CHANGES times, in different scenes, where the pictures differ most. Same length only.
 
     These are not problems. They only give a person something to look at when no check can explain the change.
-    `frames` is a dictionary to keep the frames of those moments in, so they don't have to be read again.
+    `frames` is a dictionary to keep the frames of those moments in, so they don't have to be read again. See grab_both().
     """
     if other_length(old, new) or size_of(old) != size_of(new):
         return []
@@ -215,11 +281,11 @@ def biggest_changes(old, new, frames=None):
     while places and len(picked) < MAX_CHANGES:
         count = MAX_CHANGES - len(picked)  # at least this many are needed, so read them at the same time
         batch, places = places[:count], places[count:]
-        for at, (before, after) in grab_both(old, new, batch, (64, 64), panel_size(new)).items():
+        for (at, _), (before, after) in grab_both(old, new, [(at, at) for at in batch], (64, 64), panel_size(new)).items():
             tiny = before[0], after[0]
             if None not in tiny and not any(alike(tiny, other) for other in picked.values()):
                 picked[at] = tiny
-                frames[at] = [before[1:], after[1:]]
+                frames[at, at] = [before[1:], after[1:]]
     return sorted(picked)
 
 
@@ -270,7 +336,7 @@ def alike(some, others):
 
 
 def choose_moments(problems, old, new):
-    """Pick (time, title, level) for the pictures: the middle of each bad stretch first."""
+    """Pick the moments that show the problems: the middle of each bad stretch first."""
     moments = []
     visual = [p for p in problems if p["id"] in TITLES]
     for problem in visual:
@@ -278,10 +344,9 @@ def choose_moments(problems, old, new):
             middle = (start + end) / 2
             if old and middle > old["seconds"] - 0.2 and start + 0.5 < old["seconds"] - 0.2:
                 middle = (start + old["seconds"] - 0.2) / 2 + 0.25  # a moment both videos have
-            moments.append((middle, f"{TITLES[problem['id']]} {span(start, end, ' - ')}",
-                            problem["level"]))
+            moments.append(Moment(middle, f"{TITLES[problem['id']]} {span(start, end, ' - ')}", problem["level"]))
     whole = [p for p in visual if not p["stretches"]]
     if whole and len(moments) < MAX_PICTURES:
         for at in most_different(old, new, 2):
-            moments.append((at, TITLES[whole[0]["id"]], whole[0]["level"]))
+            moments.append(Moment(at, TITLES[whole[0]["id"]], whole[0]["level"]))
     return moments[:MAX_PICTURES]

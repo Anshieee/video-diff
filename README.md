@@ -100,6 +100,22 @@ video-diff old.mp4 out/video.mp4 --page
 
 If the picture changed and nothing it can see explains why, it says so and shows you the biggest changes, because a person can spot things this can't. It does that next to a sound problem too.
 
+### When the length changed
+
+A new intro moves every scene after it. So if the length changed by more than 0.25 seconds, the scenes of both videos are lined up first, and each one is compared with its own old version:
+
+```text
+👀 The video looks different: 1 added scene, 1 changed scene. No problem was found automatically, so check the pictures and watch it once. Length changed from 0:10.5 to 0:12.5.
+   Added: a scene of 2.0s at 0:00.0 in the new video.
+   Changed: 0:07.0 before, 0:09.0 after (1.0% of the picture).
+```
+
+- **An added or removed scene** gets a picture too. The other side says "Not in this version".
+- **A scene that only moved, or lasts longer or shorter,** is not called changed. If nothing else happened, it says "Timing only".
+- **`before-after.html` puts each video at its own time** when you click a change, and keeps the scenes in step from there.
+
+This is skipped if the picture is broken, for example black, because then that is what you need to see. [It has limits](#honest-limits) too.
+
 ## With a coding agent
 
 [SKILL.md](SKILL.md) tells Claude Code, Codex, Gemini, Cursor and other agents to run this after they edit video code. For agents that load skills from a folder, clone the repository there, for example:
@@ -115,7 +131,7 @@ For any other agent, add a line to its instructions file: "After changing video 
 | `status` | Meaning | Exit code |
 |---|---|---|
 | `ok` | No problem and no visible change was found | 0 |
-| `changed` | The picture or the length changed. Someone should look at the `moments` | 0 |
+| `changed` | The picture or the length changed. Someone should look at the `moments`, which have a time for each video | 0 |
 | `warn` | A new warning | 0 |
 | `fail` | A new failure | 1 |
 | `first_run` | There was no old video, so the new one was only checked on its own | 0 |
@@ -263,9 +279,18 @@ jobs:
 
 - **It finds technical breakage, not wrong content.** A wrong caption, the wrong clip or text that runs off the screen passes. When the picture changed you get before/after pictures from up to three scenes, and you have to look at them. Very small changes may be missed.
 - **It doesn't compare what you hear.** It notices sound that is missing, silent, very quiet or too loud. It does not notice the wrong music or a changed voice.
-- **If the length changed, there are no such pictures.** You are asked to watch the video once. A different length only fails if the new video is suddenly under 3 seconds long.
+- **A different length does not fail,** unless the new video is suddenly under 3 seconds long.
+- **Lining up scenes after a length change can go wrong.** It found all 26 known changes in 29 test pairs cut together from real renders, without a false alarm. But its limits were adjusted on those same videos, so expect mistakes on yours. Watch the video once, because:
+  - Anything shorter than half a second, such as a flash, counts as part of a transition and is not reported.
+  - Something cut out of a scene that is otherwise the same only counts as timing, even if a word was only visible there.
+  - A scene that moved to another place shows up as removed there and added here.
+  - Two scenes with the same layout and other words can be mixed up. After a complete redesign, the pairs mean little.
+  - A progress bar or page number that depends on the length makes every scene "changed".
+  - A video that also changed shape, such as from 16:9 to 9:16, is not lined up. That fails anyway.
+  - Only the first 20 minutes are compared, and videos over a minute are looked at less closely.
+- **If the length stayed the same, scenes are compared by time.** With a new intro and an equally long cut elsewhere, every scene looks changed.
 - **A deliberate black pause** of half a second or more in the middle fails the first time it appears.
-- **When the length changes, problems are matched by how long they last.** A new one of the same length can be mistaken for an old one.
+- **When the length changes, problems such as silence are matched by how long they last.** A new one of the same length can be mistaken for an old one.
 - **The limits were tuned on vertical videos.** Other shapes work, because the old video is the standard, but they were tested less.
 - **It has had little testing on real projects.** An earlier version ran on real faults from seven public projects. Those faults also helped to shape the rules, so they prove little. It caught lost sound and black scenes, and missed text that ran off the screen. On 13 harmless-looking changes that really altered a video, it raised one false warning, blocked nothing, and missed one real mistake (white text on white).
 - **No outside developer has used it yet.** If you do, please [say how it went](https://github.com/kc975/video-diff/issues).

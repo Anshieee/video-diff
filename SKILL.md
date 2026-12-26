@@ -30,7 +30,7 @@ It prints the result as JSON, and saves `video-diff.json`, `before-after.html` a
    | `status` | Exit code | What to do |
    |---|---|---|
    | `ok` | 0 | Say that no problem and no visible change was found. If the change was meant to be visible, find out why it isn't |
-   | `changed` | 0 | Open every file in `pictures` and look. Is each difference what the user asked for? If the length changed there are no pictures, so check that the new length is intended |
+   | `changed` | 0 | Open every file in `pictures` and look. Is each difference what the user asked for? If the length changed, check that this is intended too, and read `scene_alignment` |
    | `warn` | 0 | Look at `new_problems`. Fix it, or tell the user why it is on purpose |
    | `fail` | 1 | Something in `new_problems` broke. Use its `times` and `fix`, repair the code, render and compare again |
    | `first_run` | 0 | There was no old video, so nothing was compared. Say so |
@@ -56,7 +56,8 @@ It prints the result as JSON, and saves `video-diff.json`, `before-after.html` a
   ],
   "fixed_problems": [],
   "older_problems": [],
-  "moments": [{"at": 6.25, "title": "Black 0:05 - 0:08"}],
+  "moments": [{"at": 6.25, "title": "Black 0:05 - 0:08", "kind": "problem", "old_at": 6.25, "new_at": 6.25}],
+  "scene_alignment": null,
   "pictures": ["before-after-1.jpg"],
   "page": "before-after.html"
 }
@@ -67,8 +68,28 @@ This is shortened. The real one also describes both videos.
 - Read `status` first, then `new_problems`. Those are the ones this change caused.
 - `times` is a list of `[start, end]` in seconds, and `at` is in seconds too. Use them to find the scene in the code. `times` can be empty when a problem has no single place, such as missing sound.
 - `level` is `FAIL` or `WARN`.
+- `kind` is `problem`, `changed`, `added` or `removed`. `old_at` and `new_at` are where to look in each video. One of them is `null` if that video doesn't have the scene.
 - `older_problems` were there before the change. Mention them, but don't fix them unless asked.
 - `pictures` and `page` are file names inside the results folder. The printed JSON names that folder in `out`.
+
+### If the length changed
+
+Then the scenes were lined up first, so a scene that only moved is not reported. `scene_alignment` says how:
+
+```json
+{
+  "compared": true,
+  "summary": ["Added: a scene of 2.0s at 0:00.0 in the new video", "Changed: 0:07.0 before, 0:09.0 after (1.0% of the picture)"],
+  "changes": [{"kind": "changed", "old_at": 6.998, "new_at": 8.998, "share": 0.0096, "box": [0.66, 0.72, 0.8, 0.79],
+               "old_times": [5.5, 8.5], "new_times": [7.5, 10.5]}],
+  "scenes": [{"kind": "same", "old_times": [0.0, 2.5], "new_times": [2.0, 4.5], "starts_later": 2.0, "lasts_longer": 0.0}]
+}
+```
+
+- `changes` has every change, and `moments` only the three clearest. `box` is left, top, right and bottom, as shares of the picture.
+- It is `null` if the length is the same, or if the picture is broken. Fix that first and compare again.
+- With `"compared": false`, the scenes could not be lined up and `summary` says why. Don't report that as "nothing changed".
+- "Timing only" means that no scene looks different. It can miss flashes under half a second, and words that were only visible in a part that was cut out. A scene that moved to another place is listed as removed and added.
 
 ## In a HyperFrames, Remotion, OpenMontage or Manim project
 

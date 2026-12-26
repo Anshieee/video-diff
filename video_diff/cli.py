@@ -8,10 +8,11 @@ import tempfile
 from pathlib import Path
 
 from . import __version__, pictures, report
-from .compare import could_not_check, judge, looks_different
+from .compare import could_not_check, could_not_line_up, judge, looks_different, other_length, scenes_compared
 from .measure import NoFile, look_at, measure
+from .scene_align import MAX_SECONDS, CannotAlign, align_videos
 from .tools import CannotCheck, find_tools, helpers, say
-from .words import clock, printable
+from .words import printable
 
 OUT = "video-diff-out"
 RESULT, COMMENT, PAGE = "video-diff.json", "comment.md", "before-after.html"
@@ -133,6 +134,17 @@ def measure_both(args):
     return old, new, note, False
 
 
+def line_up(old, new):
+    """Find what changed between two videos of different lengths. Return (an Alignment or None, why there is none)."""
+    if max(old["seconds"], new["seconds"]) > 60:
+        say("The length changed, so the scenes are being lined up. This can take a minute.", sys.stderr)
+    try:
+        found = align_videos(old["path"], new["path"])
+    except CannotAlign as problem:
+        return None, str(problem)
+    return (None, found.note) if found.note else (found, "")
+
+
 def compare(args, out):
     """Return (result, old, new, pictures)."""
     try:
@@ -143,24 +155,35 @@ def compare(args, out):
     result = judge(old, new, note)
 
     moments = pictures.choose_moments(result["groups"]["new"], old, new)
-    changes, frames = [], {}
-    if old and not moments and not same_file:  # a problem you can only hear must not hide a changed picture
+    changes, frames, found, why = [], {}, None, ""
+    if old and other_length(old, new):
+        # The same moment is at another time now. A broken picture is worse news than an edit, so that is shown alone.
+        if not any(moment.level == "FAIL" for moment in moments):
+            found, why = line_up(old, new)
+        scenes = pictures.scene_moments(found) if found else []
+        moments = moments[:pictures.MAX_PICTURES - len(scenes)] + scenes
+    elif old and not moments and not same_file:  # a problem you can only hear must not hide a changed picture
         changes = pictures.biggest_changes(old, new, frames)
-        moments = [(at, "BIGGEST CHANGE" if len(changes) == 1 else f"CHANGE {number} OF {len(changes)}", "INFO")
+        moments = [pictures.Moment(at, "BIGGEST CHANGE" if len(changes) == 1 else f"CHANGE {number} OF {len(changes)}")
                    for number, at in enumerate(changes, 1)]
-    result["moments"] = [(at, title) for at, title, _ in moments]
+    result["moments"] = moments
     saved = []
     if not args.no_pictures:
-        frames.update(pictures.grab_both(old, new, [at for at, _, _ in moments if at not in frames], pictures.panel_size(new)))
+        places = [moment.places for moment in moments if moment.places not in frames]
+        frames.update(pictures.grab_both(old, new, places, pictures.panel_size(new)))
         with tempfile.TemporaryDirectory() as work:
-            for at, title, level in moments:
+            for moment in moments:
                 name = f"before-after-{len(saved) + 1}.jpg"
-                marked = pictures.picture(out / name, old, new, at, title, level, frames[at], Path(work))
+                marked = pictures.picture(out / name, old, new, moment, frames[moment.places], Path(work))
                 if marked is not None:
                     result["marked"] = result.get("marked", False) or marked
-                    saved.append((name, f"{'Before and after' if old else 'New video'} at {clock(at, True)}: {title.lower()}"))
+                    saved.append((name, moment.caption(bool(old))))
     if changes:
         result = looks_different(result, old, new, changes, len(saved))
+    elif found:
+        result = scenes_compared(result, old, new, found, len(saved), MAX_SECONDS)
+    elif why:
+        result = could_not_line_up(result, why)
     return result, old, new, saved
 
 
