@@ -1,5 +1,8 @@
 """The video-diff command."""
 import argparse
+import concurrent.futures
+import contextlib
+import errno
 import filecmp
 import json
 import os
@@ -7,11 +10,16 @@ import sys
 import tempfile
 from pathlib import Path
 
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None
+
 from . import __version__, pictures, report
-from .compare import could_not_check, could_not_line_up, judge, looks_different, other_length, scenes_compared
+from .compare import before_is_a_guess, could_not_check, could_not_line_up, judge, looks_different, other_length, scenes_compared
 from .measure import NoFile, look_at, measure
-from .scene_align import MAX_SECONDS, CannotAlign, align_videos
-from .tools import CannotCheck, find_tools, helpers, say
+from .scene_align import MAX_SECONDS, CannotAlign, align_videos, match_videos
+from .tools import BadFile, CannotCheck, Stopped, find_tools, helpers, say, stop_cleanly
 from .words import printable
 
 OUT = "video-diff-out"
@@ -21,16 +29,29 @@ exit codes:
   0  no new failure (new warnings are shown, but do not fail)
   1  something new is broken
   2  could not check
-  130  stopped with Ctrl-C
+  130  stopped with Ctrl-C (143 or 129 if another program stopped it)
 
 Keep a copy of the old video before you render again, or there is nothing to compare with.
 """
 
 
 class Parser(argparse.ArgumentParser):
+    json = False  # whether --json is one of the words, which matters even if the others make no sense
+
     def _print_message(self, message, file=None):  # so `video-diff --help | head` ends quietly too
         if message:
             say(message, file or sys.stderr, end="")
+
+    def error(self, message):
+        if self.json:
+            print_error(f"Could not check: {message}", None)
+        super().error(message)
+
+
+def print_error(reason, out):
+    """The JSON for something that went wrong before or after the check, with the same fields as any other result."""
+    result = {**could_not_check(reason), "moments": []}
+    say(json.dumps({**report.summary(result, None, None, [], None, None), "out": out}, indent=2))
 
 
 def build_parser():
@@ -49,7 +70,9 @@ def build_parser():
     parser.add_argument("--version", action="version", version=f"video-diff {__version__}")
     ci = parser.add_argument_group("for pull request checks")
     ci.add_argument("--old-optional", action="store_true",
-                    help="if the old video is missing or unreadable, check the new one on its own instead of stopping")
+                    help="if the old video is missing or damaged, check the new one on its own instead of stopping")
+    ci.add_argument("--fail-first-run", action="store_true",
+                    help="without an old video, exit with 1 if the new one has a failure, such as a black scene")
     ci.add_argument("--picture-url", default="", metavar="PREFIX",
                     help=f"web address to put before the picture names in {COMMENT}")
     ci.add_argument("--unlinked-pictures", action="store_true", help=f"make pictures, but do not show them in {COMMENT}")
@@ -61,30 +84,83 @@ def read_arguments(words):
     # A file called "-clip.mp4" must not be mistaken for an option.
     options = {name for action in parser._actions for name in action.option_strings}
     words = [f"./{word}" if word.startswith("-") and word not in options and os.path.exists(word) else word for word in words]
+    parser.json = "--json" in words
     args = parser.parse_intermixed_args(words)
+    if "" in (*args.videos, args.old, args.new):  # must never pass for "there is no old video"
+        parser.error("the name of a video is empty. Is a variable in your script not set?")
+    if not args.out:
+        parser.error("the name of the results folder (--out) is empty. Is a variable in your script not set?")
     if args.videos:
-        if args.old or args.new:
+        if args.old is not None or args.new is not None:
             parser.error("give the videos as OLD NEW or with --old and --new, not both")
         if len(args.videos) != 2:
             parser.error(f"give two videos, OLD and NEW ({len(args.videos)} given)")
         args.old, args.new = args.videos
-    if not args.new:
+    if args.new is None:
         parser.error("give two videos: video-diff OLD NEW")
     return args
 
 
-def prepare(folder):
-    """Make the results folder and clear old results, so they are never mistaken for new ones."""
+def make_folder(folder, name):
+    """Make the results folder. `name` is what it was called on the command line."""
+    if folder.exists() and not folder.is_dir():
+        raise CannotCheck(f"Could not check: the results folder cannot be used, because '{name}' is a file. "
+                          "Give --out the name of a folder.")
     if not folder.is_dir():
         folder.mkdir(parents=True)
         (folder / ".gitignore").write_text("*\n", encoding="utf-8")  # results don't belong in anyone's repository
+
+
+@contextlib.contextmanager
+def only_run(folder, name):
+    """Stop if another video-diff is busy in this folder, because the results of the two would get mixed up.
+
+    The lock is on the folder itself, so there is no file to clean up, and it ends with the program, whatever happens.
+    Windows can't do this. There, two runs at once need two folders without a warning.
+    """
+    if fcntl is None:
+        yield
+        return
+    handle = os.open(folder, os.O_RDONLY)
+    try:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as problem:
+            if problem.errno in (errno.EWOULDBLOCK, errno.EAGAIN, errno.EACCES):
+                raise CannotCheck(f"Could not check: another video-diff is still busy in '{name}'. "
+                                  "Wait for it, or give each run its own folder with --out.")
+            # Some network drives have no locks. That is no reason to stop.
+        yield
+    finally:
+        os.close(handle)
+
+
+def prepare(folder, comment_wanted):
+    """Clear old results, so they are never mistaken for new ones. Files of someone else stay."""
     with tempfile.TemporaryFile(dir=folder):  # fails now, not after all the work, if nothing can be saved here
         pass
+    comment = folder / COMMENT
+    ours = (comment.is_file() and not comment.is_symlink()
+            and comment.read_text(encoding="utf-8", errors="replace").startswith(report.MARKER))
+    if comment_wanted and not ours and os.path.lexists(comment):
+        raise CannotCheck(f"Could not check: the results folder already has a {COMMENT} that video-diff did not make. "
+                          "Move it, or choose another folder with --out.")
     for name in (RESULT, PAGE, *(f"before-after-{n}.jpg" for n in range(1, pictures.MAX_PICTURES + 1))):
         (folder / name).unlink(missing_ok=True)
-    comment = folder / COMMENT
-    if comment.is_file() and comment.read_text(encoding="utf-8", errors="replace").startswith(report.MARKER):
+    if ours:
         comment.unlink()
+
+
+def save(path, text):
+    """Write a file in one go: nobody ever sees half of it, and a link that was put there is replaced, not followed."""
+    half = path.with_name(f".{path.name}.part")
+    half.unlink(missing_ok=True)
+    try:
+        with half.open("x", encoding="utf-8", errors="replace") as file:
+            file.write(text)
+        os.replace(half, path)
+    finally:
+        half.unlink(missing_ok=True)
 
 
 def for_new(step, path):
@@ -101,28 +177,34 @@ def for_old(step, path, optional):
     try:
         return step(path), ""
     except CannotCheck as problem:
-        if not optional:
+        if not optional or not isinstance(problem, BadFile):  # a full disk says nothing about the old video
             raise CannotCheck(f"Could not check the old video: {problem}")
         return None, ("The old code did not produce a video, so there is nothing to compare with."
                       if isinstance(problem, NoFile) else
                       "The old video could not be read, so there is nothing to compare with.")
 
 
-def together(*jobs):
-    """Do these (function, words...) at the same time, and return their results in this order."""
+def together(*jobs, hurry=True):
+    """Do these (function, words...) at the same time, and return their results in this order.
+
+    `hurry` stops the others as soon as one fails. Without it, the first one in the list that fails is the one you hear about.
+    """
     with helpers(len(jobs)) as pool:
         waiting = [pool.submit(*job) for job in jobs]
+        if hurry:
+            for job in concurrent.futures.wait(waiting, return_when=concurrent.futures.FIRST_EXCEPTION).done:
+                job.result()
         return [job.result() for job in waiting]
 
 
 def measure_both(args):
     """Return (old video or None, new video, why there is no old one, whether both files are exactly the same)."""
     path = Path(args.new).resolve()
-    if not args.old:
+    if args.old is None:
         return None, *together((for_new, measure, path)), "There is no earlier video.", False
     old_path = Path(args.old).resolve()
     # Look at both files first, because measuring takes much longer. If neither is any good, it names the new one.
-    _, (_, note) = together((for_new, look_at, path), (for_old, look_at, old_path, args.old_optional))
+    _, (_, note) = together((for_new, look_at, path), (for_old, look_at, old_path, args.old_optional), hurry=False)
     if note:
         return None, *together((for_new, measure, path)), note, False
     if path.samefile(old_path):
@@ -134,12 +216,15 @@ def measure_both(args):
     return old, new, note, False
 
 
-def line_up(old, new):
-    """Find what changed between two videos of different lengths. Return (an Alignment or None, why there is none)."""
+def line_up(old, new, broken=None):
+    """Find what changed between two videos of different lengths. Return (an Alignment or None, why there is none).
+
+    With `broken`, the (start, end) of each broken part, it only finds out where each scene is in the old video.
+    """
     if max(old["seconds"], new["seconds"]) > 60:
         say("The length changed, so the scenes are being lined up. This can take a minute.", sys.stderr)
     try:
-        found = align_videos(old["path"], new["path"])
+        found = align_videos(old["path"], new["path"]) if broken is None else match_videos(old["path"], new["path"], broken)
     except CannotAlign as problem:
         return None, str(problem)
     return (None, found.note) if found.note else (found, "")
@@ -152,16 +237,25 @@ def compare(args, out):
     except CannotCheck as problem:
         raise CannotCheck(f"Could not check: {problem}")
     old, new, note, same_file = measure_both(args)
-    result = judge(old, new, note)
+    result = judge(old, new, note, args.fail_first_run)
 
     moments = pictures.choose_moments(result["groups"]["new"], old, new)
     changes, frames, found, why = [], {}, None, ""
     if old and other_length(old, new):
-        # The same moment is at another time now. A broken picture is worse news than an edit, so that is shown alone.
-        if not any(moment.level == "FAIL" for moment in moments):
+        # The same scene is at another time now, so look up where it was, or "before" would show some other scene.
+        # A broken picture is worse news than an edit, so then the scenes are only matched and the edits are left out.
+        if any(moment.level == "FAIL" for moment in moments):
+            stretches = [part for problem in result["groups"]["new"] for part in problem["stretches"] or []]
+            matched, unknown = line_up(old, new, stretches)
+            moments = pictures.placed(moments, matched)
+            if not all(moment.sure for moment in moments):
+                unknown = unknown or f"only the first {MAX_SECONDS // 60} minutes are read"
+                result = before_is_a_guess(result, unknown)
+            result["matched"] = matched
+        else:
             found, why = line_up(old, new)
-        scenes = pictures.scene_moments(found) if found else []
-        moments = moments[:pictures.MAX_PICTURES - len(scenes)] + scenes
+            scenes = pictures.scene_moments(found) if found else []
+            moments = pictures.placed(moments, found)[:pictures.MAX_PICTURES - len(scenes)] + scenes
     elif old and not moments and not same_file:  # a problem you can only hear must not hide a changed picture
         changes = pictures.biggest_changes(old, new, frames)
         moments = [pictures.Moment(at, "BIGGEST CHANGE" if len(changes) == 1 else f"CHANGE {number} OF {len(changes)}")
@@ -188,31 +282,33 @@ def compare(args, out):
 
 
 def run(args):
-    folder = Path(args.out)
-    out = folder.resolve()  # the terminal shows this one, so it can be opened from anywhere
-    prepare(out)
-    try:
-        result, old, new, saved = compare(args, out)
-    except Exception as problem:  # always leave a result behind, never only a traceback
-        if not isinstance(problem, CannotCheck):
-            say(f"ERROR: {type(problem).__name__}: {problem}", sys.stderr)
-        reason = str(problem) if isinstance(problem, CannotCheck) else "Could not check: video-diff itself hit an error."
-        result, old, new, saved = {**could_not_check(reason), "moments": []}, None, None, []
+    out = Path(args.out).resolve()  # the terminal shows this one, so it can be opened from anywhere
+    make_folder(out, args.out)
+    with only_run(out, args.out):
+        prepare(out, args.comment)
+        try:
+            result, old, new, saved = compare(args, out)
+        except Exception as problem:  # always leave a result behind, never only a traceback
+            if not isinstance(problem, CannotCheck):
+                say(f"ERROR: {type(problem).__name__}: {problem}", sys.stderr)
+            reason = str(problem) if isinstance(problem, CannotCheck) else "Could not check: video-diff itself hit an error."
+            result, old, new, saved = {**could_not_check(reason), "moments": []}, None, None, []
 
-    page = PAGE if args.page and new else None
-    if page:
-        (out / PAGE).write_text(report.page_text(result, old, new, saved, out), encoding="utf-8", errors="replace")
-    if args.comment:
-        (out / COMMENT).write_text(report.comment_text(result, old, new, saved, args.picture_url, not args.unlinked_pictures),
-                                   encoding="utf-8", errors="replace")
-    summary = report.summary(result, old, new, saved, page, COMMENT if args.comment else None)
-    (out / RESULT).write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+        page = PAGE if args.page and new else None
+        if page:
+            save(out / PAGE, report.page_text(result, old, new, saved, out))
+        if args.comment:
+            save(out / COMMENT, report.comment_text(result, old, new, saved, args.picture_url, not args.unlinked_pictures))
+        summary = report.summary(result, old, new, saved, page, COMMENT if args.comment else None)
+        save(out / RESULT, json.dumps(summary, indent=2) + "\n")
     if args.json:
         say(json.dumps({**summary, "out": args.out}, indent=2))
     elif result["status"] == "error":
         say(printable(report.headline(result)), sys.stderr)
     else:
         say(report.terminal_text(result, old, new, saved, out, page, summary["comment"]))
+    if page and report.names_folders([video["path"] for video in (old, new) if video], out):
+        say(f"Before you share {PAGE}: its links to the videos show the names of the folders they are in.", sys.stderr)
     return result["exit_code"]
 
 
@@ -221,18 +317,26 @@ def main(words=None):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(errors="backslashreplace")
     try:
-        return start(read_arguments(sys.argv[1:] if words is None else words))
-    except KeyboardInterrupt:  # helpers() has already stopped every ffmpeg
-        say("Stopped before it was finished, so there is no result.", sys.stderr)
-        return 130  # what programs return after Ctrl-C
+        with stop_cleanly():
+            return start(read_arguments(sys.argv[1:] if words is None else words))
+    except KeyboardInterrupt as stopped:  # helpers() has already stopped every ffmpeg
+        with contextlib.suppress(OSError):  # the terminal itself may be gone
+            say("Stopped before it was finished, so there is no result.", sys.stderr)
+        return 128 + (stopped.number if isinstance(stopped, Stopped) else 2)  # what programs return: 130 after Ctrl-C
 
 
 def start(args):
+    """Run it, and turn everything that can go wrong into exit code 2. Code 1 would claim that the video broke."""
     try:
         return run(args)
-    except OSError as problem:  # exit code 1 would claim that the video broke
-        reason = f"Could not check: the results folder cannot be used ({problem.strerror})."
-        if args.json:
-            say(json.dumps({"video_diff": __version__, "status": "error", "exit_code": 2, "verdict": reason}, indent=2))
-        say(report.headline(could_not_check(reason)), sys.stderr)
-        return 2
+    except CannotCheck as problem:
+        reason = str(problem)
+    except OSError as problem:
+        reason = f"Could not check: the results folder cannot be used ({problem.strerror}): '{args.out}'."
+    except Exception as problem:
+        say(f"ERROR: {type(problem).__name__}: {problem}", sys.stderr)
+        reason = "Could not check: video-diff itself hit an error while it saved the results."
+    if args.json:
+        print_error(reason, args.out)
+    say(printable(report.headline(could_not_check(reason))), sys.stderr)
+    return 2

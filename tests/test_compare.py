@@ -15,7 +15,7 @@ from urllib.parse import unquote
 
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
-from video_diff import checker, cli, compare, measure, pictures, report  # noqa: E402
+from video_diff import checker, cli, compare, measure, pictures, report, words  # noqa: E402
 
 COLORS = ("0x1d2b64", "0xffd95c", "0x6a2a80", "0x9ff0d8")
 SCENE = 2  # seconds
@@ -61,8 +61,38 @@ class Matching(unittest.TestCase):
 
     def test_untrusted_text_is_made_harmless(self):
         text = report.safe("a\n@team <img src=x> [link](http://x.test) #12 `code` |")
-        for bad in ("\n", "@", "<img", "[link]", " #1", "http://", " `", " |"):
+        for bad in ("\n", "@team", "<img", "[link", " #1", "http://", " `", " |"):
             self.assertNotIn(bad, text)
+
+    def test_github_reads_codes_before_it_looks_for_names_and_links(self):
+        """GitHub turns "&#64;name" into "@name" first, and that into a mention. So this reads the text the way it does."""
+        hostile = "@octocat #12 GH-12 gh-7 www.evil.example http://evil.example a@b.example $x$ [a](b) ![c](d) `e` ~~f~~ &#64;you"
+        seen = html.unescape(re.sub(r"\\([^\w\s])", r"\1", report.safe(hostile)))
+        for wrong in (r"@\w", r"#\d", r"(?i)gh-\d"):
+            self.assertNotRegex(seen, wrong)
+        self.assertNotRegex(report.safe(hostile), r"(?i)www\.|://|(?<!\\)[\[\]`~]")
+        self.assertEqual(seen.replace("\u200b", ""), hostile, "a reader must still see the same text")
+
+    def test_every_cell_of_the_table_is_made_harmless(self):
+        bad = {"id": "x", "name": "@a | b", "status": "<b>", "detail": "[c](d) @e", "data": {}}
+        table = "\n".join(report.checks_table({"checks": [bad], "black": []}, {"checks": [bad], "black": []}))
+        for wrong in ("@a", "@e", "<b>", "[c]"):
+            self.assertNotIn(wrong, table)
+        self.assertEqual(table.count("|") - table.count("\\|"), 5 * 4)
+
+
+class Wording(unittest.TestCase):
+    def test_times_are_not_rounded_to_another_second(self):
+        for stretch, says in (((5, 7.5), "0:05.0 to 0:07.5"), ((5.6, 6.2), "0:05.6 to 0:06.2"), ((4, 6), "0:04 to 0:06"),
+                              ((4.98, 6.03), "0:05 to 0:06"), ((59.96, 60), "1:00"), ((0, 62.25), "0:00.0 to 1:02.2")):
+            self.assertEqual(words.span(*stretch), says)
+        self.assertEqual(words.clocks(3.5, 4), ["0:03.5", "0:04.0"])
+
+    def test_a_video_whose_pixels_are_stretched(self):
+        plain = {"path": Path("x.mp4"), "seconds": 8.0, "width": 180, "height": 320, "ratio": 0.5625, "problems": {}, "checks": []}
+        verdict = compare.judge(plain, dict(plain, ratio=1.125))["verdict"]
+        self.assertIn("the video is still 180x320, but its pixels are stretched, so it is shown in another shape", verdict)
+        self.assertNotIn("from 180x320 to 180x320", verdict)
 
 
 class StyleIsNotABreak(unittest.TestCase):
@@ -484,7 +514,7 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(code, 1)
         for bad in ("@team", "<b>", "[x](y)"):
             self.assertNotIn(bad, comment)
-        self.assertIn("&#64;team", comment)
+        self.assertIn("@&#8203;team", comment)
 
     def test_picture_links(self):
         url = "https://example.test/blob/pictures/pr-1/abc/"

@@ -3,7 +3,7 @@ import re
 import stat
 
 from . import checker
-from .tools import LOCAL_AND_PIPE, NUMBER, CannotCheck, run
+from .tools import LOCAL_AND_PIPE, NUMBER, BadFile, CannotCheck, run
 
 EDGE_BLACK = 1.0     # black this short at the very start or end is just a fade
 NEARLY_STILL = 0.66  # a part was already still if at least this share of it was
@@ -113,7 +113,7 @@ def problems_in(checks, seconds, black, almost=()):
     return found
 
 
-class NoFile(CannotCheck):
+class NoFile(BadFile):
     """There is no file with this name."""
 
 
@@ -122,9 +122,9 @@ def find_file(path):
     try:
         kind = path.stat().st_mode
         if stat.S_ISDIR(kind):
-            raise CannotCheck(f"expected a video file, got a directory named '{path.name}'.")
+            raise BadFile(f"expected a video file, got a directory named '{path.name}'.")
         if not stat.S_ISREG(kind):  # such as a pipe, which can't be read twice
-            raise CannotCheck(f"'{path.name}' is not a normal file. Save the video as a file first.")
+            raise BadFile(f"'{path.name}' is not a normal file. Save the video as a file first.")
         path.open("rb").close()
     except (FileNotFoundError, NotADirectoryError):
         raise NoFile(f"no file found named '{path.name}'.")
@@ -145,5 +145,7 @@ def measure(path):
     find_file(path)
     found = checker.check(path)
     black, almost = find_black(found["black_parts"], found["seconds"])
+    if not black and any(item["data"].get("all_black") for item in found["checks"]):  # so short that it looked like a fade
+        black, almost = [[0.0, found["seconds"]]], []
     return {**found, "path": path, "black": black,
             "problems": problems_in(found["checks"], found["seconds"], black, almost)}

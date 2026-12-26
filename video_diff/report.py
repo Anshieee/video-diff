@@ -2,9 +2,8 @@
 import re
 
 from . import __version__
-from .page import BOX_NOTE, page_text  # noqa: F401  (cli.py uses page_text from here)
+from .page import BOX_NOTE, names_folders, page_text  # noqa: F401  (cli.py uses the last two from here)
 from .pictures import Moment
-from .scene_align import describe
 from .words import FIXES, clock, printable, sentence
 
 MARKER = "<!-- video-diff -->"  # .github/workflows/check.yml finds its own comment by this
@@ -24,13 +23,22 @@ def told_twice(result):
 
 # ---------------------------------------------------------------- Markdown
 
+GAP = "&#8203;"  # an invisible space. GitHub reads "&#64;name" as "@name", so writing the sign as a code is no help
+
+
 def safe(text):
-    """Make untrusted text (file names, error messages) harmless inside Markdown."""
+    """Make untrusted text (file names, error messages) harmless inside Markdown.
+
+    check.yml takes the whole comment apart in the same way, so keep the two alike.
+    """
     text = printable(text)[:1000]
     text = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-    text = re.sub(r"([\\`*_\[\]()|~!])", r"\\\1", text)
-    text = re.sub(r"(?<!&)#", "&#35;", text)
-    return text.replace("@", "&#64;").replace("://", "&#58;//")
+    text = re.sub(r"([\\*_()\]|!])", r"\\\1", text)
+    text = re.sub(r"#(?=\d)", "#" + GAP, text)  # issues
+    text = re.sub(r"(?i)(gh)-(?=\d)", rf"\1{GAP}-", text)
+    text = re.sub(r"[\[`~]", lambda sign: f"&#{ord(sign[0])};", text)  # links, pictures and code
+    text = re.sub(r"(?i)(www)\.", r"\1&#46;", text.replace("://", "&#58;//"))
+    return text.replace("$", f"{GAP}${GAP}").replace("@", "@" + GAP)  # maths, people and mail addresses
 
 
 def item(problem):
@@ -51,7 +59,7 @@ def checks_table(old, new):
     rows = [head, "|---" * (head.count("|") - 1) + "|"]
 
     def add(name, was, now, detail):
-        rows.append("| " + " | ".join([safe(name), *([was] if old else []), now, safe(detail)]) + " |")
+        rows.append("| " + " | ".join(map(safe, [name, *([was] if old else []), now, detail])) + " |")
 
     for check in new["checks"]:
         was = before.get(check["id"], check)
@@ -75,10 +83,10 @@ def comment_text(result, old, new, pictures, picture_url="", linked=True):
     if pictures and result.get("marked"):
         links = [BOX_NOTE, "", *links]
     more = [f"- {safe(line)}" for line in result.get("lines", [])]  # what changed, if the scenes had to be lined up
+    if result["note"]:  # such as why there was nothing to compare with. A clean new video is no reason to leave that out
+        lines += [safe(result["note"]), ""]
     if not problems:  # one line, and pictures if the video looks different
         return "\n".join(lines + (more + [""] if more else []) + links).rstrip() + "\n"
-    if result["note"]:
-        lines += [safe(result["note"]), ""]
     if told_twice(result):
         lines += [FIXES[p["id"]] for p in problems if p["id"] in FIXES]
     else:
@@ -108,12 +116,14 @@ def summary(result, old, new, pictures, page, comment):
 
     def place(moment):
         old_at, new_at = moment.places
+        known = old and old_at is not None and moment.sure
         return {"at": round(moment.at, 2), "title": moment.title.capitalize(), "kind": moment.kind,
-                "old_at": None if old_at is None or not old else round(old_at, 3),
+                "old_at": round(old_at, 3) if known else None,
                 "new_at": None if new_at is None else round(new_at, 3)}
 
     return {"video_diff": __version__, "status": result["status"], "exit_code": result["exit_code"],
-            "verdict": printable(result["verdict"]), "note": result["note"], "old": video(old), "new": video(new),
+            "verdict": printable(result["verdict"]), "note": result["note"],
+            "error": printable(result["verdict"]) if result["status"] == "error" else None, "old": video(old), "new": video(new),
             "new_problems": problems("new"), "fixed_problems": problems("fixed"), "older_problems": problems("existing"),
             "moments": [place(Moment(*moment)) for moment in result.get("moments", [])],
             "scene_alignment": alignment(result),
@@ -122,10 +132,10 @@ def summary(result, old, new, pictures, page, comment):
 
 def alignment(result):
     """How the scenes of two videos of different lengths go together. None if there was no need to find out, or no use."""
-    if "lines" not in result:
+    if "summary" not in result:
         return None
     found = result.get("alignment")
-    return {"compared": bool(found), "summary": describe(found) if found else result["lines"],
+    return {"compared": bool(found), "compared_seconds": result["compared_seconds"], "summary": result["summary"],
             "changes": [{"kind": c.kind, "old_at": c.old_at, "new_at": c.new_at, "share": c.severity, "box": c.box,
                          "old_times": c.old_span, "new_times": c.new_span} for c in found.changes] if found else [],
             "scenes": [{"kind": s.kind, "old_times": s.old_span, "new_times": s.new_span, "starts_later": s.shift,
@@ -161,6 +171,6 @@ def terminal_text(result, old, new, pictures, folder, page, comment):
         lines.append(f"{'Pictures:':<14}{folder / pictures[0][0]}{more}")
     if comment:
         lines.append(f"{'Comment:':<14}{folder / comment}")
-    lines.append(f"{'Side by side:':<14}{folder / page}" if page else
-                 "\nAdd --page to watch both videos side by side in your browser.")
+    lines.append(f"{'Side by side:' if old else 'Page:':<14}{folder / page}" if page else
+                 f"\nAdd --page to watch {'both videos side by side' if old else 'the video'} in your browser.")
     return "\n".join(lines)

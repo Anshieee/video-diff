@@ -19,6 +19,7 @@ It prints the result as JSON, and saves `video-diff.json`, `before-after.html` a
 
 1. **Before you edit, keep the old video.** Copy the current render somewhere safe, such as `old.mp4` in a temporary folder. If there is none, render the unchanged code first. If you already edited the code, render the last commit in a separate checkout. Don't undo the user's changes to get it.
 2. Make the change and render again, with the same settings.
+   Two comparisons at the same time each need their own `--out` folder. The second one stops if they share one.
 3. Compare with the command above. If the command is not installed, run it from this skill's folder with full paths to the videos, and `--out` set to a folder in the user's project:
 
    ```bash
@@ -34,7 +35,9 @@ It prints the result as JSON, and saves `video-diff.json`, `before-after.html` a
    | `warn` | 0 | Look at `new_problems`. Fix it, or tell the user why it is on purpose |
    | `fail` | 1 | Something in `new_problems` broke. Use its `times` and `fix`, repair the code, render and compare again |
    | `first_run` | 0 | There was no old video, so nothing was compared. Say so |
-   | `error` | 2 | Nothing was checked. Read `verdict`. Never report this as a pass |
+   | `error` | 2 | Nothing was checked. Read `error`. Never report this as a pass |
+
+   Exit code 130, 143 or 129 means that it was stopped halfway. Then there is no result.
 
 5. Tell the user the `verdict`, and the path to `before-after.html` inside `out`, which plays both videos side by side.
 
@@ -42,35 +45,45 @@ It prints the result as JSON, and saves `video-diff.json`, `before-after.html` a
 
 ```json
 {
+  "video_diff": "0.1.0",
   "status": "fail",
   "exit_code": 1,
-  "verdict": "This change broke the video: the picture is black from 0:05 to 0:08.",
+  "verdict": "This change broke the video: the picture is black from 0:05.0 to 0:07.5.",
+  "note": "",
+  "error": null,
+  "old": {"file": "old.mp4", "seconds": 15.0, "width": 1080, "height": 1920},
+  "new": {"file": "new.mp4", "seconds": 15.0, "width": 1080, "height": 1920},
   "new_problems": [
     {
       "id": "black",
       "level": "FAIL",
-      "text": "the picture is black from 0:05 to 0:08",
+      "text": "the picture is black from 0:05.0 to 0:07.5",
       "fix": "Check that the scene's images and clips exist and load before rendering.",
       "times": [[5.0, 7.5]]
     }
   ],
   "fixed_problems": [],
   "older_problems": [],
-  "moments": [{"at": 6.25, "title": "Black 0:05 - 0:08", "kind": "problem", "old_at": 6.25, "new_at": 6.25}],
+  "moments": [{"at": 6.25, "title": "Black 0:05.0 - 0:07.5", "kind": "problem", "old_at": 6.25, "new_at": 6.25}],
   "scene_alignment": null,
   "pictures": ["before-after-1.jpg"],
-  "page": "before-after.html"
+  "page": "before-after.html",
+  "comment": null,
+  "out": "video-diff-out"
 }
 ```
 
-This is shortened. The real one also describes both videos.
+Every result has all of these fields, also when something went wrong. Then the lists are empty and the rest is `null`.
 
 - Read `status` first, then `new_problems`. Those are the ones this change caused.
 - `times` is a list of `[start, end]` in seconds, and `at` is in seconds too. Use them to find the scene in the code. `times` can be empty when a problem has no single place, such as missing sound.
-- `level` is `FAIL` or `WARN`.
-- `kind` is `problem`, `changed`, `added` or `removed`. `old_at` and `new_at` are where to look in each video. One of them is `null` if that video doesn't have the scene.
+- `level` is `FAIL` or `WARN`. `fix` is `null` if there is no standard advice.
+- `note` is one more sentence that the user should hear, or empty. It says why there was nothing to compare with, or that the scenes could not be lined up.
+- `error` is the reason if `status` is `error`, and `null` in every other case. `old` and `new` are `null` for a video that is missing or could not be read.
+- `kind` is `problem`, `changed`, `added` or `removed`. `old_at` and `new_at` are where to look in each video, and `at` is the place in the new one. `old_at` or `new_at` is `null` if that video doesn't have the scene. `old_at` is also `null` if nobody knows where it was, and `note` says so.
 - `older_problems` were there before the change. Mention them, but don't fix them unless asked.
-- `pictures` and `page` are file names inside the results folder. The printed JSON names that folder in `out`.
+- `pictures`, `page` and `comment` are file names inside the results folder. `page` and `comment` are `null` without `--page` and `--comment`.
+- `out` is that folder, exactly as it was typed, so it can be a relative path. It is `null` if the command itself was wrong. Only the printed JSON has it, not the saved file.
 
 ### If the length changed
 
@@ -79,6 +92,7 @@ Then the scenes were lined up first, so a scene that only moved is not reported.
 ```json
 {
   "compared": true,
+  "compared_seconds": 12.5,
   "summary": ["Added: a scene of 2.0s at 0:00.0 in the new video", "Changed: 0:07.0 before, 0:09.0 after (1.0% of the picture)"],
   "changes": [{"kind": "changed", "old_at": 6.998, "new_at": 8.998, "share": 0.0096, "box": [0.66, 0.72, 0.8, 0.79],
                "old_times": [5.5, 8.5], "new_times": [7.5, 10.5]}],
@@ -86,8 +100,15 @@ Then the scenes were lined up first, so a scene that only moved is not reported.
 }
 ```
 
-- `changes` has every change, and `moments` only the three clearest. `box` is left, top, right and bottom, as shares of the picture.
-- It is `null` if the length is the same, or if the picture is broken. Fix that first and compare again.
+- `compared_seconds` is how much of the longer video was compared, counted from its start. Only the first 20 minutes are. If that was not everything, `summary` says so, and the rest still has to be watched.
+- `changes` has every change, and `moments` only the three clearest. In `changes`:
+  - `share` is how much of the picture is different, from 0 to 1. It is always 1 for an added or removed scene.
+  - `box` is left, top, right and bottom, as shares of the picture. It is `null` for an added or removed scene.
+  - `old_times` and `new_times` are the start and end of the whole scene, in seconds. One of them is `null` if that video doesn't have it, and so is `old_at` or `new_at`.
+- `scenes` has both videos from start to end. `kind` is `same`, `changed`, `added` or `removed`, with the same `null` rule for the times:
+  - `starts_later` is how many seconds later the scene starts than before. It is negative if it starts earlier.
+  - `lasts_longer` is how many seconds longer it is on screen. It is negative if it is shorter. Both are 0 if only one video has the scene.
+- `scene_alignment` is `null` if the length is the same, or if the picture is broken. Fix that first and compare again. `old_at` in `moments` is still the right scene.
 - With `"compared": false`, the scenes could not be lined up and `summary` says why. Don't report that as "nothing changed".
 - "Timing only" means that no scene looks different. It can miss flashes under half a second, and words that were only visible in a part that was cut out. A scene that moved to another place is listed as removed and added.
 

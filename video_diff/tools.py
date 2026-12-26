@@ -1,15 +1,18 @@
 """Find and run ffmpeg."""
+import atexit
 import contextlib
 import errno
 import functools
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
 TIMEOUT_SECONDS = 600
+LONGEST_TIMEOUT = 4 * 3600  # a damaged file can claim to last for years
 INSTALL_FFMPEG = {
     "darwin": "On a Mac with Homebrew: brew install ffmpeg",
     "win32": "On Windows: winget install Gyan.FFmpeg",
@@ -26,10 +29,36 @@ class CannotCheck(Exception):
     """A video could not be checked at all. This is not the same as a problem in the video."""
 
 
+class BadFile(CannotCheck):
+    """The file itself is the reason: it is missing, damaged or not a video. So not a full disk or a slow computer."""
+
+
+class Stopped(KeyboardInterrupt):
+    """Someone or something asked the program to stop. `number` says how, such as signal.SIGTERM."""
+
+    def __init__(self, number=signal.SIGINT):
+        super().__init__(number)
+        self.number = int(number)
+
+
+def find_program(name):
+    """The full path of a program, or None. Only looks in the folders on the PATH.
+
+    On Windows, shutil.which() starts with the current folder. Then an ffmpeg.exe in a project from a stranger would run.
+    """
+    if sys.platform == "win32":
+        name += ".exe"
+    for folder in os.environ.get("PATH", os.defpath).split(os.pathsep):
+        path = shutil.which(os.path.join(folder, name)) if os.path.isabs(folder) else None
+        if path:
+            return path
+    return None
+
+
 @functools.lru_cache(maxsize=None)
 def find_tools():
     """Return the full paths of ffmpeg and ffprobe."""
-    paths = {name: shutil.which(name) for name in ("ffmpeg", "ffprobe")}
+    paths = {name: find_program(name) for name in ("ffmpeg", "ffprobe")}
     missing = [name for name, path in paths.items() if not path]
     if missing:
         command = INSTALL_FFMPEG.get(sys.platform)
@@ -42,10 +71,29 @@ def find_tools():
 _running, _lock, _stopping = set(), threading.Lock(), threading.Event()
 
 
+def stop_all():
+    """Stop every ffmpeg right away."""
+    with _lock:
+        for process in _running:
+            process.kill()
+
+
+atexit.register(stop_all)  # helpers() has already done this. Only here so that nothing can ever be left running
+
+
 def run(command, text=True, folder=None, seconds=0):
     """Run ffmpeg or ffprobe. `seconds` is how much video it has to play through, so long ones get longer."""
+    if threading.current_thread() is threading.main_thread():
+        # The main thread is the one that gets interrupted. That must not happen between starting an ffmpeg and writing
+        # down that it runs, or nobody would stop it. So another thread starts it, and this one only waits.
+        with helpers(1) as pool:
+            return pool.submit(_run, command, text, folder, seconds).result()
+    return _run(command, text, folder, seconds)
+
+
+def _run(command, text, folder, seconds):
     name, *words = command
-    limit = max(TIMEOUT_SECONDS, round(seconds))
+    limit = min(max(TIMEOUT_SECONDS, round(seconds)), LONGEST_TIMEOUT)
     with _lock:
         if _stopping.is_set():
             raise CannotCheck("stopped")
@@ -59,7 +107,7 @@ def run(command, text=True, folder=None, seconds=0):
         except subprocess.TimeoutExpired:
             process.kill()
             raise CannotCheck(f"{name} took longer than {limit} seconds")
-        except BaseException:  # Ctrl-C
+        except BaseException:
             process.kill()
             raise
         finally:
@@ -70,7 +118,7 @@ def run(command, text=True, folder=None, seconds=0):
 
 @contextlib.contextmanager
 def helpers(count):
-    """Threads for running ffmpeg several times at once. Only for the main thread, which is the one Ctrl-C interrupts.
+    """Threads for running ffmpeg several times at once. Only for the main thread, which is the one that gets interrupted.
 
     Leaving early, because of Ctrl-C or an error, stops every ffmpeg right away instead of waiting for it to finish.
     """
@@ -78,14 +126,39 @@ def helpers(count):
     try:
         yield pool
     except BaseException:
-        with _lock:  # so no new one can slip through
-            _stopping.set()
-            for process in _running:
-                process.kill()
+        _stopping.set()  # first, so no new one can slip through
+        stop_all()
         raise
     finally:
         pool.shutdown()
         _stopping.clear()
+
+
+@contextlib.contextmanager
+def stop_cleanly():
+    """Treat being told to stop like Ctrl-C: every ffmpeg is stopped, and no temporary file is left behind.
+
+    Without this, Python ends at once on SIGTERM (what most time limits send, also those of coding agents) and on SIGHUP
+    (the terminal was closed), while ffmpeg goes on in the background. SIGKILL can't be caught by any program.
+    """
+    usual = {"SIGINT": signal.default_int_handler, "SIGTERM": signal.SIG_DFL, "SIGHUP": signal.SIG_DFL}  # Windows has no SIGHUP
+    before = {}
+    if threading.current_thread() is threading.main_thread():
+        numbers = {getattr(signal, name): way for name, way in usual.items() if hasattr(signal, name)}
+        before = {number: way for number, way in numbers.items() if signal.getsignal(number) == way}  # leave nohup's alone
+
+    def stop(number, frame):
+        for each in before:  # more of them must not interrupt the cleaning up
+            signal.signal(each, lambda *_: None)  # not SIG_IGN, or Python prints an error about one that just came in
+        raise Stopped(number)
+
+    try:
+        for number in before:
+            signal.signal(number, stop)
+        yield
+    finally:
+        for number, way in before.items():
+            signal.signal(number, way)
 
 
 def say(text, stream=None, end="\n"):

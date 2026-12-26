@@ -24,6 +24,8 @@ You need Python 3.9 or newer, and ffmpeg. There is nothing else to install.
    python3 -m unittest discover -s tests
    ```
 
+   The ones in `tests/test_in_browser.py` need Chrome and are skipped without it.
+
 4. Open a pull request. GitHub runs the same tests on three versions of ffmpeg.
 
 | File | What is in it |

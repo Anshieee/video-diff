@@ -266,6 +266,19 @@ class LengthChanged(unittest.TestCase):
         self.assertNotIn("tracks", black().data)
 
 
+class Folders(unittest.TestCase):
+    def test_links_that_name_folders_outside_the_project(self):
+        out = Path("/work/project/video-diff-out")
+        for path, tells in (("/work/project/old.mp4", False), ("/work/project/out/old.mp4", False), ("/work/project/video-diff-out/old.mp4", False),
+                            ("/work/old.mp4", False), ("/work/private name/old.mp4", True), ("/elsewhere/old.mp4", True)):
+            self.assertEqual(page.names_folders([Path(path)], out), tells, path)
+        self.assertTrue(page.names_folders([Path("/work/project/old.mp4"), Path("/elsewhere/clips/new.mp4")], out))
+
+    def test_a_name_that_is_not_utf8(self):
+        name = os.fsdecode(b"/work/caf\xe9.mp4")
+        self.assertEqual(page.link_to(Path(name), Path("/work/out")), "../caf%E9.mp4")
+
+
 class Safety(unittest.TestCase):
     def assert_harmless(self, found, normal):
         self.assertEqual([tag for tag, _ in found.tags], [tag for tag, _ in normal.tags], "an element was added or lost")

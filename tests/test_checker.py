@@ -1,8 +1,10 @@
 """Tests of the measurements that came from shorts-qa. Its own repository tests them in more depth."""
+import random
 import re
 import subprocess
 import sys
 import tempfile
+import tracemalloc
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -101,6 +103,27 @@ class Measurements(unittest.TestCase):
         result = judge(measure.measure(whole), measure.measure(cut))
         self.assertEqual((result["exit_code"], result["groups"]["new"][0]["id"]), (1, "cutoff"))
 
+    def test_file_that_is_damaged_in_the_middle(self):
+        whole, hurt = self.work / "sound.mp4", self.work / "hurt.mp4"
+        ffmpeg("-i", self.make("source.mp4", video="null"), "-c:v", "libx264", "-preset", "ultrafast", "-crf", "10", "-pix_fmt", "yuv420p",
+               "-c:a", "copy", whole)
+        data = bytearray(whole.read_bytes())
+        start = len(data) // 3
+        data[start:start + len(data) // 8] = random.Random(1).choices(range(256), k=len(data) // 8)
+        hurt.write_bytes(data)
+        self.assert_found(whole)
+        found = next(check for check in checker.check(hurt)["checks"] if check["id"] == "whole_file")
+        self.assertEqual("FAIL", found["status"])
+        self.assertRegex(found["detail"], r"damaged: ffmpeg reported \d+ errors")
+        result = judge(measure.measure(whole), measure.measure(hurt))
+        self.assertEqual((result["exit_code"], result["groups"]["new"][0]["id"]), (1, "cutoff"))
+
+    def test_a_very_short_video_that_is_all_black(self):
+        path = self.make("short-black.mp4", video="drawbox=color=black:t=fill", seconds=0.9)
+        problems = measure.measure(path)["problems"]
+        self.assertEqual("the picture is black", problems["black"]["text"])
+        self.assertNotIn("bars", problems)
+
     def test_a_render_that_stopped_almost_at_once(self):
         clip, longer = (self.make(f"{n}s.mp4", video="null", seconds=n) for n in (1, 2))
         good, clip, longer = map(measure.measure, (self.good, clip, longer))
@@ -185,6 +208,21 @@ class PlayedOnce(unittest.TestCase):
 
     def test_a_long_video_keeps_no_large_copies(self):
         self.assertEqual(len(decode.copy_jobs(decode.COPY_UP_TO + 1)), 1)
+
+    def test_memory_does_not_grow_with_every_picture(self):
+        peaks = []
+        for seconds in (25, 85):  # both long enough for the 40 larger pictures it always keeps
+            path = self.work / f"tiny-{seconds}.mp4"
+            ffmpeg("-f", "lavfi", "-i", f"testsrc2=size=64x112:rate=60:duration={seconds}", "-c:v", "libx264", "-preset", "ultrafast",
+                   "-pix_fmt", "yuv420p", path)
+            with mock.patch.object(decode, "COPY_UP_TO", 0):
+                tracemalloc.start()
+                try:
+                    checker.check(path)
+                    peaks.append(tracemalloc.get_traced_memory()[1])
+                finally:
+                    tracemalloc.stop()
+        self.assertLess((peaks[1] - peaks[0]) / (60 * 60), 1000, "bytes for each extra picture")
 
     def test_the_whole_video_is_played_only_once(self):
         with mock.patch.object(decode, "run", wraps=decode.run) as played, mock.patch.object(checker, "run", wraps=checker.run) as others:

@@ -8,6 +8,7 @@ is gone comes out black, and a missing music file gives a video with no sound.
 """
 import json
 import math
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -121,6 +122,9 @@ def render(config, out):
 
 
 if __name__ == "__main__":
+    if not shutil.which("ffmpeg"):
+        sys.exit("The demo needs ffmpeg. Get it with: brew install ffmpeg (Mac), sudo apt install ffmpeg (Ubuntu or Debian) "
+                 "or winget install Gyan.FFmpeg (Windows)")
     here = Path(__file__).resolve().parent
     render(Path(sys.argv[1]) if len(sys.argv) > 1 else here / "scenes.json",
            Path(sys.argv[2]) if len(sys.argv) > 2 else Path("out/video.mp4"))

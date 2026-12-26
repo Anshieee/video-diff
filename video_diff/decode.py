@@ -2,6 +2,7 @@
 
 Playing a video from start to end is by far the slowest part, so do it here and nowhere else if you can.
 """
+import contextlib
 import tempfile
 from pathlib import Path
 
@@ -17,23 +18,73 @@ THUMBS = f"{FROM_ZERO},fps=2,scale=18:32,format=gray,trim=duration={COPY_UP_TO}"
 THUMB_SIZE = 18 * 32
 
 
-def play(video, jobs, seconds=0, at=None):
-    """Play `video` once and do every job at the same time. Return (ffmpeg's result, {file name: bytes}).
+@contextlib.contextmanager
+def temporary_folder():
+    """A folder for play() that is gone afterwards."""
+    try:
+        folder = tempfile.TemporaryDirectory()
+    except OSError as error:
+        raise CannotCheck(f"temporary files cannot be saved ({error.strerror}).")
+    with folder as name:
+        yield Path(name)
+
+
+def play(video, jobs, folder, seconds=0, at=None):
+    """Play `video` once and do every job at the same time. The files end up in `folder`. Return ffmpeg's result.
 
     A job is (stream, filters, where the pictures go). Each one gets its own copy of every picture, so they can't
     disturb each other, and each gives exactly what it would give on its own. `at` is where to start, in seconds.
+    What is written for every single picture is too much to keep in memory if the video is long, so leave it on disk.
     """
     words = [word for stream, filters, to in jobs for word in ("-map", stream, "-vf", filters, *to)]
     try:
-        with tempfile.TemporaryDirectory() as folder:
-            # Two videos often play at once and share the computer, so allow twice the usual time.
-            # The jobs already run next to each other, so more than 2 threads for each only gets in the way.
-            result = run(["ffmpeg", "-v", "error", "-nostdin", "-filter_threads", "2", *LOCAL_ONLY,
-                          *(["-ss", f"{at:.3f}"] if at is not None else []), "-i", str(video), *words],
-                         folder=folder, seconds=2 * seconds)
-            return result, {path.name: path.read_bytes() for path in Path(folder).iterdir()}
+        # Two videos often play at once and share the computer, so allow twice the usual time.
+        # The jobs already run next to each other, so more than 2 threads for each only gets in the way.
+        result = run(["ffmpeg", "-v", "error", "-nostdin", "-filter_threads", "2", *LOCAL_ONLY,
+                      *(["-ss", f"{at:.3f}"] if at is not None else []), "-i", str(video), *words],
+                     folder=folder, seconds=2 * seconds)
     except OSError as error:
         raise CannotCheck(f"temporary files cannot be saved ({error.strerror}).")
+    if result.returncode and "No space left on device" in result.stderr:  # that is not the video's fault
+        raise CannotCheck("temporary files cannot be saved (No space left on device).")
+    return result
+
+
+class Frames:
+    """Raw pictures that were saved one after the other in a file. They are read when they are needed, one at a time.
+
+    path (Path): the file. size (int): how many bytes one picture is. most (int | None): ignore any pictures after this many.
+    """
+
+    def __init__(self, path, size, most=None):
+        count = path.stat().st_size // size if path.exists() else 0
+        self.path, self.size, self.count = path, size, count if most is None else min(count, most)
+
+    def __len__(self):
+        return self.count
+
+    def __iter__(self):
+        with self.path.open("rb") as file:
+            for _ in range(len(self)):
+                yield file.read(self.size)
+
+    def __getitem__(self, number):
+        with self.path.open("rb") as file:
+            file.seek(number * self.size)
+            return file.read(self.size)
+
+
+def notes(path):
+    """Read a file that ffmpeg's metadata filter made, line by line: (seconds into the video, name, value) for each note."""
+    at = 0.0
+    if path.exists():
+        with path.open(encoding="utf-8", errors="replace") as lines:
+            for line in lines:
+                if line.startswith("frame:"):
+                    at = float(line.rsplit("pts_time:", 1)[1])
+                else:
+                    name, _, value = line.rstrip("\n").partition("=")
+                    yield at, name, value
 
 
 def black_job(shortest):
@@ -47,14 +98,11 @@ def black_job(shortest):
                      f"{detect(0.98, 'almost.txt')}"), ("-f", "null", "-")
 
 
-def black_parts(notes, shortest):
+def black_parts(path, shortest):
     """Read [start, end] for every black part of at least `shortest` seconds from the file black_job() made."""
     found, start, at = [], None, 0.0
-    for line in notes.decode().splitlines():
-        name, _, value = line.partition("=")
-        if line.startswith("frame:"):
-            at = float(line.rsplit("pts_time:", 1)[1])
-        elif name == "lavfi.black_start":
+    for at, name, value in notes(path):
+        if name == "lavfi.black_start":
             start = float(value)
         elif name == "lavfi.black_end" and start is not None:
             found.append([start, float(value)])

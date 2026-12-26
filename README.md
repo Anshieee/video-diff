@@ -7,9 +7,9 @@ video-diff old.mp4 new.mp4 --page
 ```
 
 ```text
-❌ This change broke the video: the picture is black from 0:05 to 0:08.
+❌ This change broke the video: the picture is black from 0:05.0 to 0:07.5.
    Try: Check that the scene's images and clips exist and load before rendering.
-   Look at: 0:06.2 (black 0:05 - 0:08)
+   Look at: 0:06.2 (black 0:05.0 - 0:07.5)
 ```
 
 ![The old video shows a heart at 6 seconds. The new one is black.](docs/example.jpg)
@@ -26,13 +26,23 @@ You need Python 3.9 or newer, and ffmpeg:
 | Ubuntu or Debian | `sudo apt install ffmpeg` |
 | Windows | `winget install Gyan.FFmpeg` |
 
-Then:
+Then use one of these. `pipx` and `uv` keep the command apart from your other Python packages:
+
+```bash
+pipx install git+https://github.com/kc975/video-diff
+```
+
+```bash
+uv tool install git+https://github.com/kc975/video-diff
+```
 
 ```bash
 pip install git+https://github.com/kc975/video-diff
 ```
 
-There are no other packages to install. You can also skip pip: clone this repository and run `python3 -m video_diff` inside it.
+**`error: externally-managed-environment`?** Python from Homebrew, Ubuntu or Debian does not let `pip` install into it. Use one of the first two, or `pip` inside a virtual environment.
+
+There are no other packages to install. You can also skip all of this: clone this repository and run `python3 -m video_diff` inside it.
 
 ## Try it in a minute
 
@@ -56,7 +66,7 @@ The last lines tell you where `before-after.html` is. Open it in a browser. It o
 | `V` | Put the videos on top of each other, with a divider you can drag |
 | `M` | Sound on or off |
 
-The page is one file that loads nothing from the internet. It links to your two videos and the pictures next to it, so keep them where they are.
+The page is one file that loads nothing from the internet. It links to your two videos and the pictures next to it, so keep them where they are. A link can name the folders your videos are in. If it does, you are told before you share the page.
 
 ## Use it
 
@@ -74,7 +84,7 @@ video-diff old.mp4 out/video.mp4 --page
 | `--json` | Prints the result as JSON, for scripts and coding agents. It is always saved as `video-diff.json` too |
 | `--comment` | Saves `comment.md`, a summary for a pull request |
 | `--no-pictures` | Skips the before/after pictures |
-| `--out DIR` | Saves the results somewhere other than `video-diff-out` |
+| `--out DIR` | Saves the results somewhere other than `video-diff-out`. Two runs at the same time each need their own folder |
 
 `--old FILE --new FILE` works too. `video-diff --help` lists the rest.
 
@@ -83,7 +93,7 @@ video-diff old.mp4 out/video.mp4 --page
 | 0 | No new failure. New warnings are shown, but do not fail |
 | 1 | Something new is broken |
 | 2 | Could not check, for example because a file is missing |
-| 130 | You stopped it with Ctrl-C |
+| 130 | You stopped it with Ctrl-C. It is 143 or 129 if another program stopped it |
 
 ### What it looks for
 
@@ -93,7 +103,7 @@ video-diff old.mp4 out/video.mp4 --page
 | Sound that is gone | Silence (0.8 seconds or more) |
 | New black bars | Bars in less than half of the video, or an empty strip on one side |
 | A changed shape, or a smaller size | A bigger size |
-| A file that is cut off, or suddenly under 3 seconds long | Sound that goes on after the picture ends |
+| A file that is cut off or damaged, or suddenly under 3 seconds long | Sound that goes on after the picture ends |
 | | A black block that flickers |
 | | Scenes that went almost black |
 | | Sound that is very quiet, or loud enough to distort |
@@ -111,10 +121,10 @@ A new intro moves every scene after it. So if the length changed by more than 0.
 ```
 
 - **An added or removed scene** gets a picture too. The other side says "Not in this version".
-- **A scene that only moved, or lasts longer or shorter,** is not called changed. If nothing else happened, it says "Timing only".
+- **A scene that only moved, or lasts longer or shorter,** is not called changed. That includes a moving scene whose last frame stays on screen. If nothing else happened, it says "Timing only".
 - **`before-after.html` puts each video at its own time** when you click a change, and keeps the scenes in step from there.
 
-This is skipped if the picture is broken, for example black, because then that is what you need to see. [It has limits](#honest-limits) too.
+If the picture is broken, for example black, only that is shown, because it is what you need to see. The scenes are still lined up, so that "before" shows the scene that went black and not another one. If that does not work, the picture says "May be another scene". [Lining up has limits](#honest-limits) too.
 
 ## With a coding agent
 
@@ -157,7 +167,7 @@ jobs:
     permissions:
       contents: write # saves the pictures on a branch of their own
       pull-requests: write # leaves the comment
-    uses: kc975/video-diff/.github/workflows/check.yml@main
+    uses: kc975/video-diff/.github/workflows/check.yml@main # 0.1.0
     with:
       render: npx --yes hyperframes@0.10.74 render . -o out/video.mp4 --quality draft --workers 1 --strict
       video: out/video.mp4
@@ -183,7 +193,7 @@ jobs:
     permissions:
       contents: write # saves the pictures on a branch of their own
       pull-requests: write # leaves the comment
-    uses: kc975/video-diff/.github/workflows/check.yml@main
+    uses: kc975/video-diff/.github/workflows/check.yml@main # 0.1.0
     with:
       setup: npm ci
       render: npx remotion render MyComp out/video.mp4 --concurrency=1
@@ -210,7 +220,7 @@ jobs:
     permissions:
       contents: write # saves the pictures on a branch of their own
       pull-requests: write # leaves the comment
-    uses: kc975/video-diff/.github/workflows/check.yml@main
+    uses: kc975/video-diff/.github/workflows/check.yml@main # 0.1.0
     with:
       folder: remotion-composer
       setup: npm ci
@@ -236,7 +246,7 @@ jobs:
     permissions:
       contents: write # saves the pictures on a branch of their own
       pull-requests: write # leaves the comment
-    uses: kc975/video-diff/.github/workflows/check.yml@main
+    uses: kc975/video-diff/.github/workflows/check.yml@main # 0.1.0
     with:
       setup: |
         sudo apt-get update
@@ -264,13 +274,15 @@ jobs:
 | `setup` | What to install first. Leave the line out if there is nothing. ffmpeg is already there |
 | `folder` | Only if the commands belong in a folder of your project |
 | `minutes` | Only if one render takes longer than 15 minutes, setup included. The whole check stops after 60 |
+| `name` | Only if a pull request checks more than one video: a short name for each one, such as `intro`, in letters, digits and dashes. Without it, the checks would stop each other |
 
 `setup` and `render` run separately, so something like `source .venv/bin/activate` in `setup` is forgotten by the time `render` starts.
 
+- **If the old code can't make the video,** there is nothing to compare with. The comment says so, and the new video is checked on its own. It still fails if it has a black scene or the file is cut off.
 - **Cost:** two renders for each pull request. That is free in a public project, and uses your GitHub minutes in a private one. To run it less often, add `paths:` under `pull_request:`.
 - **Safety:** the job that runs your code can only read. A second job, which runs no project code, saves the pictures and leaves the comment. Only that one can write.
 - **Keep `on: pull_request`.** The check refuses `pull_request_target`, which can give strangers' code write access. Don't put `${{ github.event... }}` text, such as a pull request's title, in `setup` or `render` either: it would run as a command.
-- **Safer still:** replace `@main` with a full commit, so the check only changes when you decide.
+- **Keep the long number after `@`.** It is one exact version, so the check only changes when you decide. `@main` would run whatever is there that day, with write access to your project. To update, copy a newer number from the [list of commits](https://github.com/kc975/video-diff/commits/main).
 - **Forks and Dependabot** get no comment. Read the job summary instead.
 - **Pictures** go on a separate branch called `video-diff-pictures`, because a comment can't show a workflow's files.
 - **A pass is not a promise about strangers' code.** The check shares a machine with the code it renders, so read the pull request too.
@@ -282,7 +294,7 @@ jobs:
 - **A different length does not fail,** unless the new video is suddenly under 3 seconds long.
 - **Lining up scenes after a length change can go wrong.** It found all 26 known changes in 29 test pairs cut together from real renders, without a false alarm. But its limits were adjusted on those same videos, so expect mistakes on yours. Watch the video once, because:
   - Anything shorter than half a second, such as a flash, counts as part of a transition and is not reported.
-  - Something cut out of a scene that is otherwise the same only counts as timing, even if a word was only visible there.
+  - Something cut out of a scene that is otherwise the same only counts as timing, even if a word was only visible there. The same goes for a small detail that is only in the part that got longer.
   - A scene that moved to another place shows up as removed there and added here.
   - Two scenes with the same layout and other words can be mixed up. After a complete redesign, the pairs mean little.
   - A progress bar or page number that depends on the length makes every scene "changed".

@@ -10,12 +10,16 @@ How it works:
    for longer lines up for free. A scene that only one video has is skipped, which costs a little.
 3. Pictures that lined up are compared pixel by pixel. Stretches that did not line up are split into scenes, and scenes
    in the same place in both videos are paired: a pair is "changed", what is left over is "added" or "removed".
-4. Every change is checked again on the videos' own frames, so a slide-in caught a moment apart does not count.
+4. Every change is checked again on the videos' own frames, so a slide-in caught a moment apart does not count, and
+   neither does a scene whose last frame stays on screen for longer.
+
+match_videos() stops after step 2. It only says where each moment of the new video was in the old one.
 
 Videos of the same length don't need any of this. biggest_changes() in pictures.py is much faster for those.
 """
 import json
 import math
+import shutil
 import tempfile
 from pathlib import Path
 from typing import List, NamedTuple, Optional, Tuple
@@ -47,6 +51,8 @@ REPLACE = 0.75         # pictures more unlike than this are not the same scene. 
                        # that was redone stays in its place
 HOLD = 0.4             # cost of holding a picture for one step longer. Only a little less than leaving it out, or it would
                        # be cheaper to turn a removed scene into the next one and then hold that for longer
+BROKEN = 0.7           # the same for a part of the new video that is known to be broken, such as a black scene. It is a
+                       # little cheaper, because it more likely took the place of an old scene than a brand-new one did
 STRICT = 3             # a held picture is the same picture, so there any difference counts this much more
 SHARP = 3              # weight of writing and other sharp detail, compared with brightness and colour
 FAINT = 64             # detail this faint does not count: a blank picture is not unlike another one with some noise
@@ -56,6 +62,7 @@ CUT = 10.0             # a jump this big between two pictures starts a new scene
 STILL = 0.6            # below this, nothing is sliding or fading in
 MIN_SCENE = 0.5        # seconds: anything shorter is part of a transition
 MIN_MOVING = 1.2       # seconds: a stretch that never settles has to be this long to be a scene
+MIN_HOLD = 0.3         # seconds: a picture that stays this much longer is worth a look at the frame it really is
 NEARBY = 0.4           # seconds either side to look for the same picture before calling it changed
 QUIET_GAP = 1.0        # seconds without a difference that separate two changes in one scene
 MARK_UP_TO = 0.4       # an outline around more of the picture than this says nothing
@@ -130,6 +137,8 @@ class Alignment(NamedTuple):
     scenes (list[Scene]): both videos from start to end.
     old_seconds, new_seconds (float): how long the pictures of each video last.
     note (str): why the pictures were not compared, or "".
+    old_times (list[float | None]): for each picture of the new video, `rate` a second: seconds into the old video where
+        the same scene is, or None if it does not have that scene. See old_time().
     """
     moments: List[Moment]
     changes: List[Moment]
@@ -137,6 +146,20 @@ class Alignment(NamedTuple):
     old_seconds: float
     new_seconds: float
     note: str
+    old_times: List[Optional[float]] = []
+    rate: float = 1.0
+
+    def covers(self, at) -> bool:
+        """True if the new video was read as far as this. Only the first MAX_SECONDS are."""
+        return bool(self.old_times) and at < self.new_seconds + 0.5
+
+    def old_time(self, at) -> Optional[float]:
+        """Seconds into the old video that show the scene of the new one at `at`. None if the old one does not have it."""
+        if not self.covers(at):
+            return None
+        number = min(max(round(at * self.rate), 0), len(self.old_times) - 1)
+        was, step = self.old_times[number], 1 / self.rate
+        return None if was is None else round(max(was + min(max(at - number / self.rate, -step), step), 0), 3)
 
 
 # ---------------------------------------------------------------- reading a video
@@ -381,10 +404,11 @@ def find_cuts(video):
     return sorted(cuts)
 
 
-def line_up(old, new):
+def line_up(old, new, broken=()):
     """Line two videos up without changing the order of either (Needleman-Wunsch with a "hold" step).
 
     old, new (_Pictures): the small pictures of each video, at the same rate.
+    broken: numbers of the pictures of the new video that are known to be broken.
     Returns a list of (i, j): old picture i goes with new picture j. None means the other video has nothing for it.
     """
     wide = new.count + 1
@@ -392,6 +416,7 @@ def line_up(old, new):
     above = [j * SKIP for j in range(wide)]
     steps[:wide] = b"\x03" * wide
     details = [(look, (detail + FAINT) * TILES ** 2) for look, detail in zip(new.looks, new.detail)]
+    most = [REPLACE] + [BROKEN if j in broken else REPLACE for j in range(new.count)]
     for i, look in enumerate(old.looks, 1):
         detail = old.detail[i - 1] * TILES ** 2
         row, at = [i * SKIP], i * wide
@@ -400,7 +425,7 @@ def line_up(old, new):
         for j, gap in enumerate([math.dist(look, other) ** 2 / (detail + rest) for other, rest in details], 1):  # _unlike()
             held = STRICT * gap + HOLD
             aside, how = (SKIP, 0) if held > SKIP else (held, 1)
-            best, step = above[j - 1] + (gap if gap < REPLACE else REPLACE), 0
+            best, step = above[j - 1] + (gap if gap < most[j] else most[j]), 0
             if above[j] + aside < best:
                 best, step = above[j] + aside, 1 + how
             if left + aside < best:
@@ -416,6 +441,23 @@ def line_up(old, new):
         i -= step in (0, 1, 2)
         j -= step in (0, 3, 4)
     return path[::-1]
+
+
+def _old_numbers(path, count, cuts):
+    """For each picture of the new video: the number of the old picture that shows the same scene, or None.
+
+    path: what line_up() returned. count (int): how many pictures the new video has. cuts: the cuts in the new video.
+    A scene that is longer now has pictures without a partner. If a quarter of it has one, those take the closest one.
+    """
+    partner, numbers = {}, []
+    for i, j in path:
+        if i is not None and j is not None:
+            partner.setdefault(j, i)
+    for first, last in _pieces(range(count), cuts):
+        known = [j for j in range(first, last + 1) if j in partner]
+        for j in range(first, last + 1):
+            numbers.append(partner[min(known, key=lambda k: abs(k - j))] if 4 * len(known) > last - first else None)
+    return numbers
 
 
 def _stretches(path, old, new, cuts):
@@ -531,14 +573,20 @@ def _pair_up(costs):
 # ---------------------------------------------------------------- what really changed
 
 class _Search:
-    """Goes through two lined-up videos and collects the changes."""
+    """Goes through two lined-up videos and collects the changes.
 
-    def __init__(self, videos, size, rate, folder):
-        self.videos, self.size, self.eye = videos, size, _Eye(size)
+    judge (bool): False if only the scenes are wanted, and not whether they look different.
+    broken: (start, end) in seconds of each part of the new video that is known to be broken.
+    """
+
+    def __init__(self, videos, size, rate, folder, judge=True, broken=()):
+        self.videos, self.size, self.eye, self.judge = videos, size, _Eye(size), judge
         self.old, self.new = self.both(lambda item: _Pictures(item[1], size, rate, keep=Path(folder) / item[0]),
                                        zip(("old", "new"), videos))
         self.cuts = [set(find_cuts(video)) for video in (self.old, self.new)]
         self.parts = []  # (kind or None, old span, new span, moments), in the order they play
+        self.broken = {j for start, end in broken for j in range(math.ceil(start * rate), math.ceil(end * rate))}
+        self.hold = None, None, None  # the last place where stays() looked, its frames, and a picture that is one of them
         self.shown = {}  # for each moment: its picture numbers, and the first and last picture that differ, in each video
 
     @staticmethod
@@ -547,8 +595,10 @@ class _Search:
             return list(pool.map(work, items))
 
     def run(self):
-        self.end = 0  # how far the new video has been covered
-        stretches = _stretches(line_up(self.old, self.new), self.old, self.new, self.cuts)
+        self.ends = [0, 0]  # how far each video has been covered
+        path = line_up(self.old, self.new, self.broken)
+        self.old_times = [None if i is None else i / self.old.rate for i in _old_numbers(path, self.new.count, self.cuts[1])]
+        stretches = _stretches(path, self.old, self.new, self.cuts)
         self.in_both = [set(range(video.count)).difference(*(part[side] for matched, part in stretches if not matched))
                         for side, video in enumerate((self.old, self.new))]
         for matched, part in stretches:
@@ -595,8 +645,8 @@ class _Search:
         for group in groups:
             (i, j), (i_end, j_end) = group[0], group[-1]
             spans = self.old.span(i, i_end), self.new.span(j, j_end)
-            self.parts.append((None, *spans, self.differences(group, spans)))
-            self.end = j_end + 1
+            self.parts.append((None, *spans, self.differences(group, spans) if self.judge else []))
+            self.ends = [i_end + 1, j_end + 1]
 
     def differences(self, pairs, spans):
         """Return a moment for each difference inside one scene."""
@@ -605,7 +655,7 @@ class _Search:
             if number and j == pairs[number - 1][1]:  # old pictures that were trimmed away, not changed
                 continue
             signal = self.eye.signal(self.old, i, self.new, j)
-            if signal >= 1:
+            if signal >= 1 and not self.held(pairs, number):
                 if not clusters or number - clusters[-1][-1][0] > QUIET_GAP * self.old.rate:
                     clusters.append([])
                 clusters[-1].append((number, i, j, signal))
@@ -627,6 +677,38 @@ class _Search:
                     break
         return found
 
+    def held(self, pairs, number):
+        """True if the new picture of this pair is only one that stays on screen for longer than it did."""
+        i, j = pairs[number]
+        reach = math.ceil(MIN_HOLD * self.old.rate)
+        first = last = number
+        while first and number - first < reach and pairs[first - 1][0] == i:
+            first -= 1
+        while last + 1 < len(pairs) and last - number < reach and pairs[last + 1][0] == i:
+            last += 1
+        return last - first >= reach and min(self.new.moved[j:j + 2]) < STILL and self.stays(1, j, i)
+
+    def stays(self, side, k, at):
+        """True if picture k of one video (0: old, 1: new) is a frame that the other one has around its picture `at`.
+
+        Lining up can't see that. When a scene is moving, the frame that stays on screen is most likely one between two of
+        the small pictures, so it is a little different from both.
+        """
+        video = (self.old, self.new)[side]
+        place, frames, known = self.hold
+        if place != (side, at):
+            place, frames, known = (side, at), self.frames(1 - side, at / video.rate), None
+        same = known is not None and self.eye.signal(video, k, video, known) < 1 or any(
+            self.eye.signal(video, k, frames, n) < 1 for n in range(frames.count))
+        self.hold = place, frames, k if same else known
+        return same
+
+    def frames(self, side, at):
+        """Every frame of one video (0: old, 1: new) that is close to `at` seconds."""
+        video = self.videos[side]
+        start = max(0, round((at - NEARBY) * video.rate)) / video.rate
+        return _Pictures(video, self.size, video.rate, start, at + NEARBY - start + 0.5 / video.rate)
+
     def moving(self, video, i):
         """True if something is sliding or fading in or out at picture i."""
         return any(self.eye.signal(video, i, video, k) >= 1 for k in (i - 1, i + 1) if 0 <= k < video.count)
@@ -644,13 +726,8 @@ class _Search:
 
     def confirm(self, i, j, spans):
         """Check a change on the videos' own frames around it. Returns a Moment, or None if it was only timing."""
-        def frames(item):
-            video, at = item
-            start = max(0, round((at - NEARBY) * video.rate)) / video.rate
-            return _Pictures(video, self.size, video.rate, start, at + NEARBY - start + 0.5 / video.rate)
-
         times = i / self.old.rate, j / self.new.rate
-        was, now = self.both(frames, zip(self.videos, times))
+        was, now = self.both(lambda item: self.frames(*item), enumerate(times))
         if not was.count or not now.count:  # a damaged file that cannot be read from the middle
             return None
         a, b = (min(part.count - 1, round((at - part.start) * part.rate)) for part, at in zip((was, now), times))
@@ -679,26 +756,27 @@ class _Search:
                      for a in range(len(parts[0]))]
             pairs = _pair_up([[item[0] for item in row] for row in close])
         old_used, new_used = {a for a, _ in pairs}, {b for _, b in pairs}
-        at = self.end
+        at = list(self.ends)
         a = b = 0
         while a < len(parts[0]) or b < len(parts[1]):  # in the order they play
             if a < len(parts[0]) and a not in old_used:
                 self.alone("removed", self.old, parts[0][a], at)
+                at[0] = parts[0][a][1] + 1
                 a += 1
             elif b < len(parts[1]) and b not in new_used:
-                self.alone("added", self.new, parts[1][b], parts[1][b][0])
-                at = parts[1][b][1] + 1
+                self.alone("added", self.new, parts[1][b], at)
+                at[1] = parts[1][b][1] + 1
                 b += 1
             else:
                 _, i, j = close[a][b]
                 spans = self.old.span(*parts[0][a]), self.new.span(*parts[1][b])
-                moment = self.confirm(i, j, spans) if self.unexplained(i, j) >= 1 else None
+                moment = self.confirm(i, j, spans) if self.judge and self.unexplained(i, j) >= 1 else None
                 if moment:
                     self.shown[moment] = (i, j), parts[0][a], parts[1][b]
                 self.parts.append((None, *spans, [moment] if moment else []))
-                at = parts[1][b][1] + 1
+                at = [parts[0][a][1] + 1, parts[1][b][1] + 1]
                 a, b = a + 1, b + 1
-        self.end = right[-1] + 1 if right else self.end
+        self.ends = [numbers[-1] + 1 if numbers else end for numbers, end in zip((left, right), self.ends)]
 
     def closest(self, piece, looks, other, other_looks):
         """The two settled pictures that show the same step of two scenes best: (cost, i, j)."""
@@ -707,23 +785,36 @@ class _Search:
         return min((_unlike(self.old, i, self.new, j) + 0.5 * abs(place(i, piece) - place(j, other)), i, j)
                    for i in looks for j in other_looks)
 
-    def alone(self, kind, video, piece, place):
-        """A scene that only one video has, unless it is the scene next to it going on for longer."""
+    def alone(self, kind, video, piece, at):
+        """A scene that only one video has, unless it is the scene next to it going on for longer.
+
+        at (list): how far each video had been covered before this scene.
+        """
         first, last = piece
+        side = int(video is self.new)
         best = settled(video, first, last)[0]
-        cuts, in_both = self.cuts[video is self.new], self.in_both[video is self.new]
+        cuts, in_both = self.cuts[side], self.in_both[side]
         long = round(MIN_SCENE * video.rate)
         before, after = range(first - long, first), range(last + 1, last + 1 + long)
         # It has to be like the closest picture and like one a little further away, because one of them may be in a fade
         beside = [(before[0], before[-1])] * all(k in in_both and k + 1 not in cuts for k in before) + \
                  [(after[0], after[-1])] * all(k in in_both and k not in cuts for k in after)
-        if any(max(_unlike(video, best, video, k) for k in both) < SKIP for both in beside):
-            return
-        span, at = video.span(first, last), video.time(best)
-        spans, times = ((span, None), (at, None)) if kind == "removed" else ((None, span), (None, at))
-        moment = Moment(kind, *times, 1.0, None, False, *spans, round(place / self.new.rate, 2))
+        if any(max(_unlike(video, best, video, k) for k in both) < SKIP for both in beside) or (
+                max(video.moved[first + 1:last + 1], default=0) < STILL and self.stays(side, best, at[1 - side])):
+            return self.go_on(side, piece)
+        span, shown = video.span(first, last), video.time(best)
+        spans, times = ((span, None), (shown, None)) if kind == "removed" else ((None, span), (None, shown))
+        moment = Moment(kind, *times, 1.0, None, False, *spans, round((first if side else at[1]) / self.new.rate, 2))
         self.shown[moment] = (best, best), *((piece, None) if kind == "removed" else (None, piece))
         self.parts.append((kind, *spans, [moment]))
+
+    def go_on(self, side, piece):
+        """This part belongs to the scene before it, which now lasts longer or shorter. So count it there."""
+        span = (self.old, self.new)[side].span(*piece)
+        if self.parts and self.parts[-1][0] is None and self.parts[-1][1 + side][1] == span[0]:
+            part = list(self.parts[-1])
+            part[1 + side] = part[1 + side][0], span[1]
+            self.parts[-1] = tuple(part)
 
     # ---- choosing what to show
 
@@ -759,13 +850,28 @@ def align_videos(old_path, new_path, limit=MAX_MOMENTS) -> Alignment:
     limit (int): how many moments to pick at most.
     Returns an Alignment. Raises CannotAlign if a video cannot be read.
     """
+    return _align(old_path, new_path, limit)
+
+
+def match_videos(old_path, new_path, broken=()) -> Alignment:
+    """Find out where each moment of the new video was in the old one. See Alignment.old_time().
+
+    This is for a video that is broken, so "what looks different" would say nothing new: it has no moments and no changes.
+
+    broken: (start, end) in seconds of each broken part of the new video, such as a black scene.
+    Raises CannotAlign if a video cannot be read.
+    """
+    return _align(old_path, new_path, 0, judge=False, broken=broken)
+
+
+def _align(*words, **options):
     try:
-        return _align(old_path, new_path, limit)
+        return _search(*words, **options)
     except OSError as problem:
         raise CannotAlign(f"temporary files cannot be saved ({problem.strerror})")
 
 
-def _align(old_path, new_path, limit):
+def _search(old_path, new_path, limit, **options):
     videos = _Video(old_path), _Video(new_path)
     old, new = videos
     if abs(old.ratio / new.ratio - 1) > 0.02:
@@ -775,9 +881,13 @@ def _align(old_path, new_path, limit):
     longest = min(max(old.length, new.length, 0.1), MAX_SECONDS)
     rate = min(MAX_RATE, max(MIN_RATE, int(MAX_SAMPLES / longest)))
     with tempfile.TemporaryDirectory() as folder:
-        search = _Search(videos, size, rate, folder).run()
-        return Alignment(search.choose(limit), sorted(search.changes, key=in_order), search.scenes,
-                         round(search.old.count / rate, 2), round(search.new.count / rate, 2), "")
+        needed = sum(min(video.length, MAX_SECONDS) for video in videos) * rate * 1.6 * size[0] * size[1]
+        if shutil.disk_usage(folder).free < needed:  # say so now, and not after filling up the disk
+            raise CannotAlign(f"that needs {needed / 1e6:.0f} MB of free space for temporary files")
+        search = _Search(videos, size, rate, folder, **options).run()
+        changes = sorted(search.changes, key=in_order) if search.judge else []
+        return Alignment(search.choose(limit), changes, search.scenes,
+                         round(search.old.count / rate, 2), round(search.new.count / rate, 2), "", search.old_times, rate)
 
 
 def sentence(moment) -> str:

@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import NamedTuple, Optional
 
 from .compare import other_length, size_of
-from .decode import BLOCKS, GRAY, THUMB_SIZE, THUMBS, play
+from .decode import BLOCKS, GRAY, THUMB_SIZE, THUMBS, play, temporary_folder
 from .scene_align import Moment as SceneMoment
 from .tools import LOCAL_AND_PIPE, LOCAL_ONLY, NUMBER, helpers, run
 from .words import clock, span
@@ -40,6 +40,7 @@ FONT = {  # 5x7 letters, so labels work even when ffmpeg was built without text 
 }
 
 
+UNSURE = "MAY BE ANOTHER SCENE"
 SCENE_TITLES = {"changed": "CHANGED SCENE", "added": "ADDED SCENE", "removed": "REMOVED SCENE"}
 
 
@@ -48,17 +49,24 @@ class Moment(NamedTuple):
 
     at (float): seconds into the new video. For a removed scene, that is where it is missing.
     title, level (str): what to call it, and "FAIL", "WARN" or "INFO".
-    scene (scene_align.Moment | None): where to look in each video, if the length changed. Else it is `at` in both.
+    scene (scene_align.Moment | None): what changed there and where to look in each video, if the scenes were compared.
+    ahead (float | None): for a moment without a scene: how many seconds later the same scene is in the old video.
+        None if the old video does not have it.
+    sure (bool): False if nobody knows where that is in the old video, so the same time is shown.
     """
     at: float
     title: str
     level: str = "INFO"
     scene: Optional[SceneMoment] = None
+    ahead: Optional[float] = 0.0
+    sure: bool = True
 
     @property
     def places(self):
         """Seconds into the old and the new video. None for a video that does not have this scene."""
-        return (self.scene.old_at, self.scene.new_at) if self.scene else (self.at, self.at)
+        if self.scene:
+            return self.scene.old_at, self.scene.new_at
+        return None if self.ahead is None else max(self.at + self.ahead, 0), self.at
 
     @property
     def kind(self):
@@ -72,8 +80,12 @@ class Moment(NamedTuple):
 
     def caption(self, has_old):
         old_at, new_at = self.places
-        if not self.scene:
-            return f"{'Before and after' if has_old else 'New video'} {self.ending}"
+        if not has_old:
+            return f"New video {self.ending}"
+        if not self.sure:
+            return f"Before may be another scene, after {self.ending}"
+        if old_at == new_at:
+            return f"Before and after {self.ending}"
         return f"Before at {clock(old_at, True)}, after {self.ending}" if None not in self.places else (
             f"{'Before' if new_at is None else 'After'} {self.ending}")
 
@@ -84,6 +96,19 @@ def scene_moments(found):
     return [Moment(scene.place if scene.new_at is None else scene.new_at,
                    SCENE_TITLES[scene.kind] + (f" - {number} OF {count}" if count > 1 else ""), scene=scene)
             for number, scene in enumerate(found.moments, 1)]
+
+
+def placed(moments, found):
+    """Work out where the moments are in the old video, whose scenes are at other times.
+
+    `found` is an Alignment, or None if the scenes could not be lined up.
+    """
+    def place(moment):
+        if not found or not found.covers(moment.at):
+            return moment._replace(sure=False)
+        was = found.old_time(moment.at)
+        return moment._replace(ahead=None if was is None else was - moment.at)
+    return [place(moment) for moment in moments]
 
 
 class Canvas:
@@ -125,8 +150,10 @@ def grab(video, at, *sizes):
     jobs = [("0:V:0", f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
                       f"pad={width}:{height}:-1:-1:color=0x808080,format=rgb24",
              ("-frames:v", "1", "-f", "rawvideo", str(number))) for number, (width, height) in enumerate(sizes)]
-    found = play(video["path"], jobs, at=at)[1]
-    frames = [found.get(str(number), b"") for number in range(len(sizes))]
+    with temporary_folder() as folder:
+        play(video["path"], jobs, folder, at=at)
+        files = [folder / str(number) for number in range(len(sizes))]
+        frames = [file.read_bytes() if file.exists() else b"" for file in files]
     return [frame if len(frame) == width * height * 3 else None for frame, (width, height) in zip(frames, sizes)]
 
 
@@ -202,6 +229,10 @@ def picture(target, old, new, moment, frames, work):
         canvas.fill(x - 2, y - 2, width + 4, height + 4, (120, 124, 132))
         if frames[number]:
             canvas.paste(x, y, width, height, frames[number])
+            if label == "BEFORE" and not moment.sure:
+                size = max(1, min(2, (width - 8) // (len(UNSURE) * 6)))
+                canvas.fill(x, y, width, 7 * size + 12, (32, 34, 38))
+                canvas.text(x + width // 2, y + 6, UNSURE, size)
             if box:
                 outline(canvas, x, y, (width, height), box)
         else:
@@ -341,10 +372,7 @@ def choose_moments(problems, old, new):
     visual = [p for p in problems if p["id"] in TITLES]
     for problem in visual:
         for start, end in (problem["stretches"] or [])[:3]:
-            middle = (start + end) / 2
-            if old and middle > old["seconds"] - 0.2 and start + 0.5 < old["seconds"] - 0.2:
-                middle = (start + old["seconds"] - 0.2) / 2 + 0.25  # a moment both videos have
-            moments.append(Moment(middle, f"{TITLES[problem['id']]} {span(start, end, ' - ')}", problem["level"]))
+            moments.append(Moment((start + end) / 2, f"{TITLES[problem['id']]} {span(start, end, ' - ')}", problem["level"]))
     whole = [p for p in visual if not p["stretches"]]
     if whole and len(moments) < MAX_PICTURES:
         for at in most_different(old, new, 2):

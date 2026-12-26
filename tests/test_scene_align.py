@@ -146,6 +146,37 @@ class NothingChanged(Videos):
                "-c:v", "libx264", "-preset", "ultrafast", new)
         self.assert_quiet(align_videos(old, new))
 
+    def held(self, path, at, seconds, name):
+        """The same video, but the frame just before `at` stays on screen for longer. Then it goes on."""
+        target = self.folder / f"{name}.mp4"
+        ffmpeg("-i", path, "-filter_complex", f"[0:v]split[a][b];[a]trim=0:{at},tpad=stop_mode=clone:stop_duration={seconds}[c];"
+               f"[b]trim={at},setpts=PTS-STARTPTS[d];[c][d]concat=n=2[e]", "-map", "[e]", "-c:v", "libx264", "-preset", "ultrafast",
+               "-crf", 18, target)
+        return target
+
+    def test_a_moving_scene_whose_last_frame_stays_longer(self):
+        # The frame that stays is one between two of the ten pictures a second, so it is a little unlike both.
+        moving = self.folder / "moving.mp4"
+        ffmpeg("-f", "lavfi", "-i", "testsrc2=s=640x360:r=30:d=6", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", moving)
+        slide = self.video([scene("0x181818", 6, block("0xF07020", speed=60))])
+        for number, path in enumerate((moving, slide)):
+            ending = self.folder / f"ending-{number}.mp4"
+            ffmpeg("-i", path, "-vf", "tpad=stop_mode=clone:stop_duration=1.5", "-c:v", "libx264", "-preset", "ultrafast", "-crf", 18, ending)
+            for name, longer_one in (("end", ending), ("middle", self.held(path, 2.97, 1.5, f"middle-{number}"))):
+                for way, videos in (("longer", (path, longer_one)), ("shorter", (longer_one, path))):
+                    with self.subTest((number, name, way)):
+                        result = align_videos(*videos)
+                        self.assert_quiet(result)
+                        self.assertTrue(all("Timing" in line for line in scene_align.describe(result)))
+
+    def test_a_change_in_a_scene_that_is_also_held_is_still_found(self):
+        path = self.video([scene("0x181818", 6, block("0xF07020", speed=60))])
+        held, edited = self.held(path, 2.97, 1.5, "held-too"), self.folder / "held-and-edited.mp4"
+        ffmpeg("-i", held, "-vf", box(40, 40, 90, 40, when="between(t,2,4.4)"), "-c:v", "libx264", "-preset", "ultrafast", edited)
+        changed, = align_videos(path, edited).moments
+        self.assertEqual("changed", changed.kind)
+        self.assertTrue(1.9 < changed.new_at < 4.5)
+
     def test_heavy_compression(self):
         for size in (SIZE, (360, 640)):
             with self.subTest(size=size):
@@ -310,6 +341,33 @@ class SceneChanged(Videos):
         self.assertNotIn("same", [part.kind for part in result.scenes])
 
 
+class Matched(Videos):
+    """Where a broken part of the new video was in the old one, at times that are not the same any more."""
+
+    def where(self, scenes, start, end):
+        found = scene_align.match_videos(self.video(STORY), self.video(scenes), [(start, end)])
+        self.assertEqual(([], []), (found.moments, found.changes))
+        self.assertTrue(found.covers(end))
+        self.assertFalse(found.covers(1000))
+        return found.old_time((start + end) / 2)
+
+    def test_a_black_scene_took_the_place_of_the_right_one(self):
+        def black(seconds):
+            return scene("black", seconds)
+        for name, scenes, stretch, expected in (
+                ("the first, after an intro", [INTRO, black(2.5), CHART, QUOTE, END], (2, 4.5), 1.25),
+                ("one in the middle", [INTRO, TITLE, black(3), QUOTE, END], (4.5, 7.5), 4),
+                ("the last", [INTRO, TITLE, CHART, QUOTE, black(2)], (10.5, 12.5), 9.5),
+                ("after a scene that is gone", [CHART, black(3), END], (3, 6), 7)):
+            with self.subTest(name):
+                self.assertAlmostEqual(expected, self.where(scenes, *stretch), delta=0.11)
+        self.assertTrue(2.5 <= self.where([TITLE, black(5), QUOTE, END], 2.5, 7.5) < 5.5, "longer than the scene it replaced")
+
+    def test_a_black_scene_that_is_new(self):
+        for scenes, stretch in (([TITLE, scene("black", 2), CHART, QUOTE, END], (2.5, 4.5)), (STORY + [scene("black", 2)], (10.5, 12.5))):
+            self.assertIsNone(self.where(scenes, *stretch))
+
+
 class OddInput(Videos):
     def test_changed_shape_is_not_compared(self):
         result = align_videos(self.video([TITLE]), self.video([TITLE], size=(360, 640)))
@@ -375,6 +433,13 @@ class Trouble(Videos):
             result = align_videos(self.video(STORY), self.video([INTRO] + STORY))
         self.assertEqual(["added"], [change.kind for change in result.changes])
         self.assertNotIn("removed", [part.kind for part in result.scenes])
+
+    def test_a_full_disk_is_noticed_before_the_work(self):
+        with mock.patch.object(scene_align.shutil, "disk_usage", return_value=mock.Mock(free=1000)), \
+                mock.patch.object(scene_align, "_Search") as search, \
+                self.assertRaisesRegex(scene_align.CannotAlign, r"needs \d+ MB of free space for temporary files"):
+            align_videos(self.video(STORY), self.video([INTRO] + STORY))
+        search.assert_not_called()
 
     def test_anything_that_goes_wrong_is_the_same_error(self):
         path = self.video(STORY)

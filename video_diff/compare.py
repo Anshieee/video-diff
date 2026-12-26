@@ -1,13 +1,14 @@
 """Sort the problems of two videos into new, fixed and already there, and give a verdict."""
 from .measure import DARK_EDGES, lit, nearly_still, overlap
 from .scene_align import describe
-from .words import clock, plural, sentence
+from .words import clock, clocks, plural, sentence
 
 SHIFT = 0.5          # stretches this alike in length may be the same one, moved
 GREW = 1.0           # a stretch this much longer than before has got worse
 WENT_DARK = 0.25     # an almost black part is worth a look if it kept less than this share of what was visible
 TOO_SHORT = 3.0      # a new video under this many seconds is a stopped render, if the old one was longer
 LENGTH_CHANGED = 0.25  # seconds
+ALWAYS_BROKEN = ("black", "cutoff")  # a failure even without an old video. No sound or black bars can be on purpose
 ORDER = ("black", "almost_black", "bars", "no_audio", "too_short", "cutoff", "shape", "picture_ends", "flicker",
          "strip_top", "strip_bottom", "strip_left", "strip_right", "frozen", "silence", "quiet", "clipping")
 
@@ -58,8 +59,9 @@ def compare(old, new):
                       if value["text"] != DARK_EDGES} for video in (old, new))
     was_size, now_size = size_of(old), size_of(new)
     if abs(old["ratio"] / new["ratio"] - 1) > 0.02:
-        after["shape"] = {"id": "shape", "level": "FAIL", "text": f"the video changed shape, from {was_size} to {now_size}",
-                          "stretches": None}
+        how = (f"changed shape, from {was_size} to {now_size}" if was_size != now_size else
+               f"is still {now_size}, but its pixels are stretched, so it is shown in another shape")
+        after["shape"] = {"id": "shape", "level": "FAIL", "text": f"the video {how}", "stretches": None}
     elif was_size != now_size:
         smaller = new["width"] < old["width"]
         after["shape"] = {"id": "shape", "level": "FAIL" if smaller else "WARN", "stretches": None,
@@ -121,26 +123,31 @@ def rank(key):
     return ORDER.index(key) if key in ORDER else len(ORDER)
 
 
-def judge(old, new, note=""):
-    """Return the result for a new video that could be checked. `old` is None if there is nothing to compare with."""
+def judge(old, new, note="", strict=False):
+    """Return the result for a new video that could be checked.
+
+    `old` is None if there is nothing to compare with, and `note` is why. A new video that is broken by any standard only
+    fails then if `strict` is on: someone who checks a single video wants to hear about it, but a pull request has to stop.
+    """
     if not old:
         # On its own, an almost black part is just a title card, and dark edges are just a style.
         found = [p for p in new["problems"].values() if p["id"] != "almost_black" and p["text"] != DARK_EDGES]
-        found.sort(key=lambda p: (p["level"] != "FAIL", rank(p["id"])))
+        broken = [p for p in found if strict and p["level"] == "FAIL" and p["id"] in ALWAYS_BROKEN]
+        found.sort(key=lambda p: (p not in broken, p["level"] != "FAIL", rank(p["id"])))
         verdict = "Nothing to compare with yet, and no problem was found in the new video."
-        if found:
+        if broken:
+            verdict = f"The new video is broken: {sentence(found[0])}{and_more(found)}."
+        elif found:
             verdict = f"Nothing to compare with yet. The new video has {plural(len(found), 'problem')}: {sentence(found[0])}."
-        return {"status": "first_run", "exit_code": 0, "verdict": verdict, "note": note,
+        return {"status": "fail" if broken else "first_run", "exit_code": 1 if broken else 0, "verdict": verdict, "note": note,
                 "groups": {"new": found, "fixed": [], "existing": []}}
     groups = compare(old, new)
     status, notes = "ok", extra_notes(groups, old, new)
     verdict = f"Nothing got worse. {notes}"
     if groups["new"]:
-        more = len(groups["new"]) - 1
-        tail = f" (and {plural(more, 'more problem')})" if more else ""
         status = "fail" if groups["new"][0]["level"] == "FAIL" else "warn"  # failures come first
         lead = "This change broke the video" if status == "fail" else "Worth a look"
-        verdict = f"{lead}: {sentence(groups['new'][0])}{tail}."
+        verdict = f"{lead}: {sentence(groups['new'][0])}{and_more(groups['new'])}."
     elif other_length(old, new):  # scenes_compared() has more to say if the scenes can be lined up
         status = "changed"
         verdict = f"The video is a different length. No problem was found automatically, so watch it once. {notes}"
@@ -148,10 +155,14 @@ def judge(old, new, note=""):
             "groups": groups}
 
 
+def and_more(problems):
+    return f" (and {plural(len(problems) - 1, 'more problem')})" if len(problems) > 1 else ""
+
+
 def looks_different(result, old, new, times, pictures):
     """Change the verdict when the picture changed and no problem explains it. Only a person can judge that."""
     look = f"check the {'picture' if pictures == 1 else 'pictures'}" if pictures else (
-        "look at " + " and ".join(filter(None, [", ".join(map(clock, times[:-1])), clock(times[-1])])))
+        "look at " + " and ".join(filter(None, [", ".join(clocks(*times)[:-1]), clocks(*times)[-1]])))
     if result["groups"]["new"]:  # such as lost sound, which is worse, so that stays the headline
         return {**result, "verdict": f"{result['verdict']} The picture changed too, so {look}."}
     verdict = (f"The video looks different. No problem was found automatically, so {look}. "
@@ -161,11 +172,13 @@ def looks_different(result, old, new, times, pictures):
 
 def scenes_compared(result, old, new, found, pictures, longest):
     """The same for a video whose length changed. `found` is what align_videos() found, in the first `longest` seconds."""
-    lines = describe(found)
-    if max(old["seconds"], new["seconds"]) > longest:
-        lines.append(f"Only the first {longest // 60} minutes were compared")
+    seconds = max(old["seconds"], new["seconds"])
+    warnings = [f"Only the first {longest // 60} minutes were compared"] if seconds > longest else []
+    lines = describe(found) + warnings
     look = f"check the {'picture' if pictures == 1 else 'pictures'} and " if pictures else ""
-    result = {**result, "alignment": found, "lines": lines}
+    # "summary" keeps every line for programs. "lines" is what people still have to be told after reading the verdict.
+    result = {**result, "alignment": found, "summary": list(lines), "lines": lines, "warnings": warnings,
+              "compared_seconds": min(seconds, longest)}
     if result["groups"]["new"]:
         more = f" The picture changed too, so {look}watch it once." if found.changes else ""
         return {**result, "verdict": result["verdict"] + more}
@@ -180,8 +193,14 @@ def scenes_compared(result, old, new, found, pictures, longest):
 
 def could_not_line_up(result, why):
     """Say that the scenes were not compared, so nobody takes silence for "nothing changed"."""
-    return {**result, "lines": [f"The length changed and the scenes could not be lined up, so there are no pictures of what "
-                                f"changed: {why.rstrip('.')}"]}
+    lines = [f"The length changed and the scenes could not be lined up, so there are no pictures of what changed: {why.rstrip('.')}"]
+    return {**result, "summary": lines, "lines": lines, "warnings": lines, "compared_seconds": 0}
+
+
+def before_is_a_guess(result, why):
+    """Say that nobody knows where the broken scenes were in the old video, so its pictures can be of other ones."""
+    return {**result, "note": "The length changed and the scenes could not be lined up, so the picture before may be of another "
+                              f"scene: {why.rstrip('.')}."}
 
 
 def could_not_check(reason):

@@ -1,4 +1,5 @@
 """Tests of the video-diff command, run the way a person or a coding agent would run it."""
+import io
 import json
 import os
 import re
@@ -15,7 +16,7 @@ from unittest import mock
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 import video_diff  # noqa: E402
-from video_diff import cli, measure  # noqa: E402
+from video_diff import cli, measure, tools  # noqa: E402
 
 CLIP = ["-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac"]
 
@@ -58,9 +59,9 @@ class CommandCase(unittest.TestCase):
 class Basics(CommandCase):
     def test_two_names_are_enough(self):
         text = self.command("old.mp4", "broken.mp4", code=1).stdout
-        self.assertIn("This change broke the video: the picture is black from 0:02 to 0:04.", text)
+        self.assertIn("This change broke the video: the picture is black from 0:02.0 to 0:03.9.", text)
         self.assertIn("Try: Check that the scene's images", text)
-        self.assertIn("Add --page", text)
+        self.assertIn("Add --page to watch both videos side by side in your browser.", text)
         self.assertEqual(self.files(), [".gitignore", "before-after-1.jpg", "video-diff.json"])
         self.assertIn(str(self.out / "before-after-1.jpg"), text)
 
@@ -109,6 +110,21 @@ class Basics(CommandCase):
         shutil.copy(self.work / "same.mp4", self.work / "-new.mp4")
         self.command("old.mp4", "-new.mp4")
 
+    def test_a_single_video_is_not_called_both(self):
+        text = self.command("--new", "old.mp4").stdout
+        self.assertIn("Add --page to watch the video in your browser.", text)
+        self.assertNotIn("both", text)
+        self.assertRegex(self.command("--new", "old.mp4", "--page").stdout, r"\nPage: +/")
+
+    def test_you_are_told_if_the_page_names_your_folders(self):
+        inside = self.command("old.mp4", "same.mp4", "--page")
+        self.assertNotIn("Before you share", inside.stderr)
+        away = self.work / "private name"
+        away.mkdir(exist_ok=True)
+        shutil.copy(self.work / "old.mp4", away)
+        done = self.command("private name/old.mp4", "same.mp4", "--page", "--out", "some/deep/folder")
+        self.assertIn("Before you share before-after.html: its links to the videos show the names of the folders", done.stderr)
+
     def test_version_and_help(self):
         self.assertEqual(self.command("--version").stdout, f"video-diff {video_diff.__version__}\n")
         text = self.command("--help").stdout
@@ -152,6 +168,130 @@ class ForPrograms(CommandCase):
         self.assertEqual(self.read("old.mp4", "gap.mp4")["status"], "warn")
 
 
+    def test_every_error_has_the_same_fields(self):
+        """A script that reads data["new_problems"] must never crash because this time something else went wrong."""
+        fields = list(self.read("old.mp4", "broken.mp4", code=1))
+        (self.work / "junk.mp4").write_bytes(b"not a video")
+        shut = self.work / "shut-for-json"
+        shut.mkdir(mode=0o500)
+        cases = {("old.mp4", "nowhere.mp4"): "no file found", ("old.mp4", "junk.mp4"): "could not read",
+                 ("old.mp4", "same.mp4", "--out", "old.mp4"): "'old.mp4' is a file. Give --out the name of a folder.",
+                 ("old.mp4",): "give two videos", ("old.mp4", "same.mp4", "--pages"): "unrecognized arguments: --pages",
+                 ("", "same.mp4"): "name of a video is empty", ("old.mp4", "same.mp4", "--out", ""): "--out",
+                 ("old.mp4", "same.mp4", "--out"): "expected one argument"}
+        if sys.platform != "win32" and os.geteuid():
+            cases["old.mp4", "same.mp4", "--out", "shut-for-json/x"] = "cannot be used (Permission denied): 'shut-for-json/x'"
+        for words, says in cases.items():
+            with self.subTest(words):
+                data = self.read("--json", *words, code=2) if words[-1] == "--out" else self.read(*words, code=2)
+                self.assertEqual(list(data), fields)
+                self.assertEqual((data["status"], data["exit_code"], data["error"]), ("error", 2, data["verdict"]))
+                self.assertIn(says, data["error"])
+                self.assertEqual([data[name] for name in ("new_problems", "fixed_problems", "older_problems", "moments", "pictures")],
+                                 [[]] * 5)
+                self.assertEqual([data[name] for name in ("old", "new", "scene_alignment", "page", "comment")], [None] * 5)
+        self.assertIsNone(self.read("old.mp4", "same.mp4")["error"])
+        self.assertIsNone(self.read("old.mp4", code=2)["out"])
+        self.assertEqual(self.read("old.mp4", "same.mp4", "--out", "old.mp4", code=2)["out"], "old.mp4")
+
+    def test_a_bug_while_saving_does_not_look_like_a_broken_video(self):
+        with mock.patch.object(cli.report, "page_text", side_effect=RuntimeError("on purpose")), \
+                mock.patch("sys.stdout", io.StringIO()) as printed, mock.patch("sys.stderr", io.StringIO()):
+            code = cli.main([str(self.work / "old.mp4"), str(self.work / "broken.mp4"), "--out", str(self.out), "--page", "--json"])
+        self.assertEqual((code, json.loads(printed.getvalue())["status"]), (2, "error"))
+
+
+class NoOldVideo(CommandCase):
+    """Without an old video the check can't do its work. That must be said every time, also if the new video looks fine."""
+
+    def read(self, *words, code=0):
+        done = self.command(*words, "--json", "--comment", "--page", code=code)
+        return (json.loads(done.stdout), (self.out / "comment.md").read_text(encoding="utf-8"),
+                (self.out / "before-after.html").read_text(encoding="utf-8"))
+
+    def test_an_empty_name_is_a_mistake_and_not_a_missing_video(self):
+        for words in (("", "old.mp4"), ("old.mp4", ""), ("--old", "", "--new", "old.mp4"), ("--old", "old.mp4", "--new", ""),
+                      ("", "old.mp4", "--old-optional"), ("--old", "", "--new", "old.mp4", "--old-optional")):
+            with self.subTest(words):
+                done = self.command(*words, code=2)
+                self.assertIn("the name of a video is empty. Is a variable in your script not set?", done.stderr)
+                self.assertEqual(done.stdout, "")
+
+    def test_a_failed_old_render_is_always_mentioned(self):
+        (self.work / "junk.mp4").write_bytes(b"not a video")
+        for old, says in (("nowhere.mp4", "The old code did not produce a video, so there is nothing to compare with."),
+                          ("junk.mp4", "The old video could not be read, so there is nothing to compare with.")):
+            for new in ("old.mp4", "broken.mp4"):  # one that looks clean, and one that does not
+                with self.subTest((old, new)):
+                    data, comment, page = self.read(old, new, "--old-optional")
+                    self.assertEqual((data["status"], data["note"]), ("first_run", says))
+                    self.assertIn(says, comment)
+                    self.assertIn(says, page)
+                    self.assertIn(says, self.command(old, new, "--old-optional").stdout)
+
+    def test_a_broken_new_video_fails_in_a_pull_request_all_the_same(self):
+        data, comment, _ = self.read("nowhere.mp4", "broken.mp4", "--old-optional", "--fail-first-run", code=1)
+        self.assertEqual((data["status"], data["exit_code"], data["new_problems"][0]["id"]), ("fail", 1, "black"))
+        self.assertTrue(data["verdict"].startswith("The new video is broken: the picture is black from 0:02.0 to 0:03.9"), data["verdict"])
+        self.assertIn("The old code did not produce a video", comment)
+        # Fine, or not to everyone's taste: a video without sound can be on purpose, and there is no old one to tell
+        ffmpeg("-i", self.work / "old.mp4", "-an", "-c", "copy", self.work / "no-sound.mp4")
+        for new in ("old.mp4", "no-sound.mp4"):
+            data, comment, _ = self.read("nowhere.mp4", new, "--old-optional", "--fail-first-run")
+            self.assertEqual(data["status"], "first_run")
+            self.assertIn("The old code did not produce a video", comment)
+
+    def test_a_full_disk_is_not_blamed_on_the_old_video(self):
+        def full(path):
+            raise tools.CannotCheck("temporary files cannot be saved (No space left on device).")
+
+        def damaged(path):
+            raise tools.BadFile("ffprobe could not read it.")
+        self.assertIn("could not be read", cli.for_old(damaged, Path("a.mp4"), True)[1])
+        with self.assertRaisesRegex(tools.CannotCheck, "No space left"):
+            cli.for_old(full, Path("a.mp4"), True)
+
+
+class ResultsFolder(CommandCase):
+    def test_a_comment_that_is_not_ours_is_kept(self):
+        self.out.mkdir()
+        target = self.work / "important.txt"
+        target.write_text("mine")
+        for make in (lambda path: path.write_text("my own notes"), lambda path: path.symlink_to(target), lambda path: path.mkdir()):
+            comment = self.out / "comment.md"
+            make(comment)
+            before = comment.lstat()
+            done = self.command("old.mp4", "broken.mp4", "--comment", code=2)
+            self.assertIn("already has a comment.md that video-diff did not make", done.stderr)
+            self.assertEqual((comment.lstat().st_mtime_ns, target.read_text()), (before.st_mtime_ns, "mine"))
+            self.command("old.mp4", "broken.mp4", code=1)  # it is only in the way if there has to be a new one
+            self.assertTrue(os.path.lexists(comment))
+            comment.rmdir() if comment.is_dir() and not comment.is_symlink() else comment.unlink()
+        self.command("old.mp4", "broken.mp4", "--comment", code=1)
+        self.command("old.mp4", "broken.mp4", "--comment", code=1)  # its own is replaced
+        self.assertEqual([path.name for path in self.out.iterdir() if path.name.endswith(".part")], [])
+
+    def test_other_results_are_replaced_and_not_written_through_a_link(self):
+        self.out.mkdir()
+        target = self.work / "elsewhere.txt"
+        target.write_text("mine")
+        for name in ("video-diff.json", "before-after.html", "before-after-1.jpg"):
+            (self.out / name).symlink_to(target)
+        self.command("old.mp4", "broken.mp4", "--page", code=1)
+        self.assertEqual(target.read_text(), "mine")
+        self.assertFalse(any(path.is_symlink() for path in self.out.iterdir()))
+
+    @unittest.skipIf(cli.fcntl is None, "Windows has no such lock")
+    def test_two_runs_in_one_folder_do_not_mix(self):
+        self.out.mkdir()
+        with cli.only_run(self.out, "video-diff-out"):
+            done = self.command("old.mp4", "broken.mp4", code=2)
+            self.assertIn("another video-diff is still busy in 'video-diff-out'", done.stderr)
+            self.assertEqual(self.files(), [])
+            self.command("old.mp4", "same.mp4", "--out", "own-folder")
+        self.command("old.mp4", "broken.mp4", code=1)
+
+
 class CouldNotCheck(CommandCase):
     """Exit code 1 means "the video broke", so every other trouble has to be 2."""
 
@@ -189,7 +329,9 @@ class CouldNotCheck(CommandCase):
         self.refused("old.mp4", "same.mp4", says="ffmpeg and ffprobe not found. Install ffmpeg", env={"PATH": ""})
 
     def test_results_folder_that_cannot_be_used(self):
-        self.refused("old.mp4", "same.mp4", "--out", "old.mp4", says="results folder cannot be used")
+        self.refused("old.mp4", "same.mp4", "--out", "old.mp4",
+                     says="results folder cannot be used, because 'old.mp4' is a file. Give --out the name of a folder.")
+        self.refused("old.mp4", "same.mp4", "--out", "old.mp4/inside", says="'old.mp4/inside'")
 
     def test_the_real_reason_is_given(self):
         (self.work / "folder.mp4").mkdir(exist_ok=True)
@@ -284,37 +426,83 @@ class SoundAndPicture(CommandCase):
 
 @unittest.skipIf(sys.platform == "win32", "Windows has other signals and pipes")
 class StoppedHalfway(CommandCase):
-    def begin(self, *words, env=None, **more):
+    def begin(self, *words, env=None, ignore=(), **more):
+        def signals():  # a shell makes what it starts in the background ignore Ctrl-C, and that would be passed on
+            for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+                signal.signal(number, signal.SIG_IGN if number in ignore else signal.SIG_DFL)
         return subprocess.Popen([sys.executable, "-m", "video_diff", *words], cwd=self.work, stderr=subprocess.PIPE, text=True,
-                                env={**os.environ, "PYTHONPATH": str(REPO), **(env or {})}, **more)
+                                preexec_fn=signals, env={**os.environ, "PYTHONPATH": str(REPO), **(env or {})}, **more)
+
+    def begin_and_hang(self, *videos, wanted, **more):
+        """Start with an ffmpeg that never finishes, and wait until `wanted` of them run. It writes down its process number."""
+        tools, self.temp, self.started = self.work / "bin", self.work / "temp", self.work / "started"
+        if not tools.exists():
+            tools.mkdir(), self.temp.mkdir()
+            (tools / "ffmpeg").write_text(f'#!/bin/sh\necho $$ >> "{self.started}"\nexec sleep 60\n')
+            (tools / "ffmpeg").chmod(0o755)
+            (tools / "ffprobe").symlink_to(shutil.which("ffprobe"))
+        self.started.write_text("")
+        process = self.begin(*videos, stdout=subprocess.PIPE, start_new_session=True,
+                             env={"PATH": f"{tools}{os.pathsep}{os.environ['PATH']}", "TMPDIR": str(self.temp)}, **more)
+        for _ in range(300):
+            if len(self.started.read_text().split()) == wanted:
+                break
+            time.sleep(0.1)
+        self.assertEqual(len(self.started.read_text().split()), wanted)
+        return process
+
+    def assert_all_gone(self, process, code):
+        output, errors = process.communicate(timeout=20)
+        self.assertEqual((process.returncode, output), (code, ""), errors)
+        self.assertEqual(errors, "Stopped before it was finished, so there is no result.\n")
+        for number in map(int, self.started.read_text().split()):
+            with self.assertRaises(ProcessLookupError, msg="an ffmpeg was left running"):
+                os.kill(number, 0)
+        self.assertEqual(list(self.temp.iterdir()), [], "temporary files were left behind")
 
     def test_ctrl_c_stops_everything_quietly(self):
-        # This ffmpeg never finishes. It writes down its process number, to see whether it is stopped too.
-        tools, temp = self.work / "bin", self.work / "temp"
-        tools.mkdir(), temp.mkdir()
-        (tools / "ffmpeg").write_text(f'#!/bin/sh\necho $$ >> "{self.work}/started"\nexec sleep 60\n')
-        (tools / "ffmpeg").chmod(0o755)
-        (tools / "ffprobe").symlink_to(shutil.which("ffprobe"))
         for videos in (("old.mp4", "moved.mp4"), ("old.mp4", "same.mp4"), ("--new", "old.mp4")):
             with self.subTest(videos):
-                started = self.work / "started"
-                started.write_text("")
-                process = self.begin(*videos, stdout=subprocess.PIPE, start_new_session=True,
-                                     env={"PATH": f"{tools}{os.pathsep}{os.environ['PATH']}", "TMPDIR": str(temp)})
-                wanted = 4 if videos == ("old.mp4", "moved.mp4") else 2  # one for the picture and one for the sound
-                for _ in range(300):
-                    if len(started.read_text().split()) == wanted:
-                        break
-                    time.sleep(0.1)
+                # one ffmpeg for the picture and one for the sound of each video
+                process = self.begin_and_hang(*videos, wanted=4 if videos == ("old.mp4", "moved.mp4") else 2)
                 process.send_signal(signal.SIGINT)  # only to Python, so it has to stop the others itself
-                output, errors = process.communicate(timeout=20)
-                self.assertEqual((process.returncode, output), (130, ""), errors)
-                self.assertEqual(errors, "Stopped before it was finished, so there is no result.\n")
-                self.assertEqual(len(started.read_text().split()), wanted)
-                for number in map(int, started.read_text().split()):
-                    with self.assertRaises(ProcessLookupError):
-                        os.kill(number, 0)
-                self.assertEqual(list(temp.iterdir()), [], "temporary files were left behind")
+                self.assert_all_gone(process, 130)
+
+    def test_a_time_limit_or_a_closed_terminal_stops_everything_too(self):
+        # A coding agent or a time limit sends SIGTERM. Python alone would end at once and leave every ffmpeg running.
+        for number, code in ((signal.SIGTERM, 143), (signal.SIGHUP, 129)):
+            with self.subTest(number):
+                process = self.begin_and_hang("old.mp4", "moved.mp4", wanted=4)
+                process.send_signal(number)
+                self.assert_all_gone(process, code)
+
+    def test_a_second_signal_does_not_interrupt_the_cleaning_up(self):
+        process = self.begin_and_hang("old.mp4", "moved.mp4", wanted=4)
+        for number in (signal.SIGTERM, signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            process.send_signal(number)
+        output, errors = process.communicate(timeout=20)
+        self.assertIn(process.returncode, (143, 130, 129))  # signals that arrive together have no order
+        self.assertNotIn("Traceback", errors)
+        for started in map(int, self.started.read_text().split()):
+            with self.assertRaises(ProcessLookupError):
+                os.kill(started, 0)
+        self.assertEqual(list(self.temp.iterdir()), [])
+
+    def test_nohup_still_works(self):
+        process = self.begin_and_hang("old.mp4", "moved.mp4", wanted=4, ignore=(signal.SIGHUP,))
+        process.send_signal(signal.SIGHUP)
+        time.sleep(0.5)
+        self.assertIsNone(process.poll(), "it should go on after the terminal was closed")
+        process.send_signal(signal.SIGTERM)
+        self.assert_all_gone(process, 143)
+
+    def test_the_signals_of_a_program_that_uses_this_are_put_back(self):
+        before = [signal.getsignal(number) for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)]
+        with self.assertRaises(tools.Stopped) as stopped, tools.stop_cleanly():
+            os.kill(os.getpid(), signal.SIGTERM)
+            time.sleep(1)
+        self.assertEqual(stopped.exception.number, signal.SIGTERM)
+        self.assertEqual([signal.getsignal(number) for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)], before)
 
     def test_a_reader_that_stops_early(self):
         for words, code in ((("old.mp4", "same.mp4"), 0), (("old.mp4", "broken.mp4", "--json"), 1), (("--help",), 0)):

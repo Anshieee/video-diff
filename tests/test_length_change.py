@@ -52,6 +52,13 @@ class LengthCase(made.Videos):
         self.assertEqual(data["pictures"], sorted(path.name for path in self.out.glob("*.jpg")))
         return data, comment, Page(html), printed.getvalue()
 
+    def assert_before_is_a_guess(self, data, comment, html, why):
+        self.assertEqual({None}, {moment["old_at"] for moment in data["moments"]})
+        self.assertIn(f"the picture before may be of another scene: {why}", data["note"])
+        for text in (comment, html.words):
+            self.assertIn("the picture before may be of another scene", text)
+        self.assertIn("![Before may be another scene, after at ", comment)
+
     def share(self, number, color, side, wide):
         """How much of one half of a before/after picture has (nearly) this colour. A wide video has its halves stacked."""
         half = "0" if side == "before" else "1"
@@ -155,6 +162,7 @@ class WhatChanged(LengthCase):
         self.assertIsNone(data["scene_alignment"])
         self.assertTrue(data["pictures"])
         self.assertNotIn("tracks", html.data)
+        self.assert_before_is_a_guess(data, comment, html, "the video changed shape")
 
 
 class NextToAProblem(LengthCase):
@@ -180,10 +188,40 @@ class NextToAProblem(LengthCase):
     def test_a_broken_picture_is_shown_alone(self):
         black = scene("black", 2)
         with mock.patch.object(cli, "align_videos") as lined_up:
-            data, *_ = self.compare(self.with_sound(STORY), self.with_sound([TITLE, black, CHART, QUOTE, END]), code=1)
+            data, comment, html, _ = self.compare(self.with_sound(STORY), self.with_sound([TITLE, black, CHART, QUOTE, END]), code=1)
         lined_up.assert_not_called()
         self.assertEqual(("black", None), (data["new_problems"][0]["id"], data["scene_alignment"]))
-        self.assertEqual({"problem"}, {moment["kind"] for moment in data["moments"]})
+        moment = data["moments"][0]
+        self.assertEqual(("problem", None, ""), (moment["kind"], moment["old_at"], data["note"]), data["moments"])  # the old one never had it
+        self.assertGreater(self.share(1, GREY, "before", wide=True), 0.5, "NOT IN THIS VERSION")
+        self.assertIn("![After at 0:03.5: black ", comment)
+        self.assertEqual("before", html.data["spots"][0]["missing"]["side"])
+        self.assertIn("The old video does not have this scene.", html.words)
+
+    def test_before_shows_the_scene_that_went_black(self):
+        """An intro moved every scene, so at the same time the old video shows another one than the one that broke."""
+        old, new = self.with_sound(STORY), self.with_sound([INTRO, TITLE, scene("black", 3), QUOTE, END])
+        data, comment, html, _ = self.compare(old, new, code=1)
+        moment, = data["moments"]
+        self.assertEqual(("problem", 6), (moment["kind"], moment["new_at"]))
+        self.assertAlmostEqual(4, moment["old_at"], delta=0.05)  # CHART was there from 2.5 to 5.5
+        self.assertIn("![Before at 0:04.0, after at 0:06.0: black 0:04.5 - 0:07.5](before-after-1.jpg)", comment)
+        self.assertGreater(self.share(1, (32, 48, 64), "before", wide=True), 0.4, "the background of CHART")
+        self.assertLess(self.share(1, (40, 48, 24), "before", wide=True), 0.01, "the background of QUOTE")
+        spot, = html.data["spots"]
+        self.assertAlmostEqual(-2, spot["shift"], delta=0.05)
+        for name in ("pin", "chip", "shot", "card"):
+            self.assertEqual(["4.000"], [f"{float(button['data-old-at']):.3f}" for button in html.having(name)], name)
+        self.assertTrue(html.data["tracks"])
+
+    def test_nobody_knows_where_the_black_scene_was(self):
+        old, new = self.with_sound(STORY), self.with_sound([INTRO, TITLE, scene("black", 3), QUOTE, END])
+        with mock.patch.object(cli, "match_videos", side_effect=scene_align.CannotAlign("ffmpeg took longer than 600 seconds")):
+            data, comment, html, printed = self.compare(old, new, code=1)
+        self.assert_before_is_a_guess(data, comment, html, "ffmpeg took longer than 600 seconds")
+        self.assertIn("the picture before may be of another scene", printed)
+        self.assertGreater(self.share(1, (32, 34, 38), "before", wide=True), self.share(1, (32, 34, 38), "after", wide=True) + 0.02,
+                           "MAY BE ANOTHER SCENE is on the picture")
 
     def test_a_dark_title_card_that_only_moved_is_not_new(self):
         card = scene("black", 2, "drawbox=x=280:y=170:w=60:h=10:color=white:t=fill")
@@ -200,7 +238,9 @@ class CannotBeLinedUp(LengthCase):
                 data, comment, html, printed = self.compare(self.with_sound(STORY), path, code=code)
                 self.assertEqual((status, [], []), (data["status"], data["moments"], data["pictures"]))
                 self.assertEqual((False, [], []), tuple(data["scene_alignment"][key] for key in ("compared", "changes", "scenes")))
-                for text in (comment, printed, *data["scene_alignment"]["summary"]):
+                self.assertEqual(0, data["scene_alignment"]["compared_seconds"])
+                self.assertNotIn("No moment stands out", html.words)
+                for text in (comment, printed, html.words, *data["scene_alignment"]["summary"]):
                     self.assertIn("the scenes could not be lined up", text)
                     self.assertIn("ffmpeg took longer than 600 seconds", text)
                 self.assertNotIn("tracks", html.data)
@@ -234,9 +274,11 @@ class Around(LengthCase):
 
     def test_only_the_first_part_of_a_very_long_video(self):
         with mock.patch.object(scene_align, "MAX_SECONDS", 8), mock.patch.object(cli, "MAX_SECONDS", 8):
-            data, comment, *_ = self.compare(self.with_sound(STORY), self.with_sound([INTRO] + STORY))
+            data, comment, html, printed = self.compare(self.with_sound(STORY), self.with_sound([INTRO] + STORY))
         self.assertEqual(["added"], [moment["kind"] for moment in data["moments"]])
-        self.assertIn("Only the first", comment)
+        for text in (comment, html.words, printed, data["scene_alignment"]["summary"][-1]):
+            self.assertIn("Only the first 0 minutes were compared", text)
+        self.assertEqual((True, 8), (data["scene_alignment"]["compared"], data["scene_alignment"]["compared_seconds"]))
 
     @unittest.skipIf(sys.platform == "win32", "Windows has other signals")
     def test_ctrl_c_while_the_scenes_are_lined_up(self):
@@ -250,6 +292,7 @@ class Around(LengthCase):
         process = subprocess.Popen(
             [sys.executable, "-m", "video_diff", str(self.with_sound(STORY)), str(self.with_sound([INTRO] + STORY)), "--out",
              str(self.folder / "stopped")], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True,
+            preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL),  # or it is ignored if the tests run in the background
             env={**os.environ, "PYTHONPATH": str(REPO), "PATH": f"{tools}{os.pathsep}{os.environ['PATH']}", "TMPDIR": str(temp)})
         for _ in range(600):
             if len(started.read_text().split()) == 2:

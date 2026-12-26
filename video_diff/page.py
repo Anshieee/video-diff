@@ -47,6 +47,7 @@ header { padding-top: 16px; padding-bottom: 12px }
   background: color-mix(in srgb, var(--tone) 14%, transparent); border: 1px solid color-mix(in srgb, var(--tone) 50%, transparent) }
 h1 { font-size: 17px; line-height: 1.35; font-weight: 600; margin: 0; flex: 1; min-width: 0; overflow-wrap: anywhere }
 .brand { flex: none; font: 600 12px var(--mono); color: var(--soft) }
+.note { margin: 8px 0 0; color: var(--warn); overflow-wrap: anywhere } .note.quiet { color: var(--soft) }
 .facts { display: flex; flex-wrap: wrap; gap: 6px 26px; margin: 12px 0 0; font: 12.5px/1.5 var(--mono) }
 .facts div { display: flex; gap: 8px; min-width: 0 } .facts dt { color: var(--soft) }
 .facts dd { margin: 0; overflow-wrap: anywhere } .facts .delta { color: var(--warn) } .facts .same { color: var(--soft) }
@@ -63,11 +64,14 @@ video { display: block; width: 100%; aspect-ratio: var(--ratio); background: #22
 .over .message, .broken .message { display: grid } .message.missing { display: none; background: #22262e; z-index: 1 }
 .absent .message.missing { display: grid } figcaption .at { flex: none; font-style: normal; color: var(--info) }
 #wipe { display: none }
-.split { display: grid; justify-items: center } .split figure { grid-area: 1 / 1; touch-action: pan-y;
+.split { display: grid; grid-template-columns: minmax(0, 1fr); justify-items: center }
+.split figure { grid-area: 1 / 1; touch-action: pan-y; container-type: inline-size;
   width: min(100%, calc(var(--tall) * var(--ratio))) }
 .split figcaption { position: absolute; z-index: 2; top: 10px; left: 10px; margin: 0; padding: 4px 9px; border-radius: 5px;
+  flex-wrap: wrap; gap: 0 8px; max-width: calc(100% - 20px);
   background: #0b0d11d9; pointer-events: none }
-.split figcaption span { display: none } .split .after figcaption { left: auto; right: 10px }
+.split figcaption span { display: none } .split .after figcaption { top: auto; bottom: 10px; left: auto; right: 10px }
+@container (min-width: 340px) { .split .after figcaption { top: 10px; bottom: auto } }  /* only if both fit in one row */
 .split .screen { cursor: ew-resize } .split .after .screen { clip-path: inset(0 0 0 var(--cut)); outline: 0 }
 .split #wipe { display: block; position: absolute; z-index: 3; top: 0; bottom: 0; left: var(--cut); width: 2px; margin-left: -1px;
   background: #fff; box-shadow: 0 0 0 1px #0008; cursor: ew-resize }
@@ -129,7 +133,7 @@ const early = video => place(video) < -0.001  // the other video has a new scene
 const shiftAt = at => { const track = tracks.find(t => at < t[0]) || tracks[tracks.length - 1]; return track ? track[1] : 0 }
 function aim(at, spot) {
   now = at
-  shift = spot && spot.shift !== undefined ? spot.shift : spot ? 0 : shiftAt(at)
+  shift = spot && spot.shift !== undefined ? spot.shift : shiftAt(at)
   hidden = spot && spot.missing || null
 }
 if (spots.length) aim(start, spots[0])
@@ -349,11 +353,25 @@ def script_json(data):
 
 
 def link_to(path, folder):
-    """A link from a page in `folder` to this file. Relative, so the page never shows private folder names."""
+    """A link from a page in `folder` to this file. It is relative, so it still works if you move the two together.
+
+    It names the folders on the way from the page to the video. See names_folders().
+    """
     try:
-        return quote(os.path.relpath(path, folder).replace(os.sep, "/"))
+        return quote(os.fsencode(os.path.relpath(path, folder).replace(os.sep, "/")))  # as bytes, for names that are not UTF-8
     except ValueError:  # Windows: the video is on another drive
         return path.as_uri()
+
+
+def names_folders(paths, folder):
+    """True if a page in `folder` shows folder names from outside the project, which can be private, such as your own name.
+
+    A video next to the results folder, or in a folder beside it, is fine. One that is further up or somewhere else is not.
+    """
+    def tells(link):
+        up = len(re.match(r"(\.\./)*", link)[0]) // 3
+        return ":" in link or up > 1 and "/" in link[3 * up:]
+    return any(tells(link_to(path, folder)) for path in paths)
 
 
 # ---------------------------------------------------------------- what to point at
@@ -361,14 +379,17 @@ def link_to(path, folder):
 def find_cards(result, new, pictures):
     """One card per new problem, then one per other moment worth a look. Each has the spots on the timeline it is about."""
     moments = [Moment(*moment) for moment in result.get("moments", [])]
-    fps = new.get("fps") or FALLBACK_FPS
+    fps, scenes = new.get("fps") or FALLBACK_FPS, result.get("alignment") or result.get("matched")
 
     def spot(moment, start=None, end=None, label=""):
         """The moment's title and time are how its picture is found."""
         at = moment.at
         image = next(((name, text) for name, text in pictures if moment.title and text.endswith(moment.ending)), None)
-        return {"at": at, "start": at - 0.25 if start is None else start, "end": at + 0.25 if end is None else end,
-                "label": label or clock(at, True), "picture": image, "whole": False}
+        place = {"at": at, "start": at - 0.25 if start is None else start, "end": at + 0.25 if end is None else end,
+                 "label": label or clock(at, True), "picture": image, "whole": False}
+        if moment.title and scenes and moment.sure and not moment.scene:
+            place.update(old_place(moment, scenes, fps, place["start"], place["end"]))
+        return place
 
     def take(title):
         """Use up the first moment with this title, or return None."""
@@ -390,15 +411,16 @@ def find_cards(result, new, pictures):
             spots.append(spot(found))
         if not spots:  # it is about the whole file, so there is no better place than the start
             spots = [{**spot(Moment(0.0, ""), 0.0, new["seconds"], "Whole video"), "whole": True}]
-        text = sentence(problem)
-        cards.append({"level": problem["level"], "title": text[0].upper() + text[1:], "text": "",
+        text, new_here = sentence(problem), [bool(s.get("missing")) for s in spots]
+        cards.append({"level": problem["level"], "title": text[0].upper() + text[1:],
+                      "text": "The old video does not have this scene." if all(new_here) else "",
                       "fix": FIXES.get(problem["id"], ""), "spots": spots})
     for moment in moments:
         text, note = "The picture looks different here.", result.get("marked")
         place = spot(moment)
         if moment.scene:
             text, note = f"{scene_align.sentence(moment.scene)}.", moment.scene.outline
-            place = {**place, **two_places(moment, result["alignment"], fps)}
+            place = {**place, **two_places(moment, scenes, fps)}
         cards.append({"level": "INFO", "title": moment.title.capitalize(), "spots": [place],
                       "text": text + (f" {BOX_NOTE}" if note else ""),
                       "fix": "If you meant to change this, there is nothing to do."})
@@ -409,6 +431,15 @@ def whole_frames(seconds, fps):
     """Times are rounded, which could be just enough to show the frame before. So round them to a whole number of frames."""
     whole = round(seconds * fps) / fps
     return round(whole if abs(whole - seconds) < SEEK else seconds, 6)
+
+
+def old_place(moment, found, fps, start, end):
+    """The same for a problem from `start` to `end`: where that scene was in the old video, if it had it."""
+    old_at, new_at = moment.places
+    if old_at is None:
+        shift = next((ahead for ends, ahead in tracks_of(found, fps) if ends > end), 0.0)
+        return {"shift": shift, "missing": {"side": "before", "from": start, "to": end}, "old_at": None, "new_at": new_at}
+    return {"shift": whole_frames(old_at - new_at, fps), "missing": None, "old_at": old_at, "new_at": new_at}
 
 
 def two_places(moment, found, fps):
@@ -546,9 +577,12 @@ def bands_html(spots, sides, seconds):
     return "".join(bands)
 
 
-def cards_html(cards, spots):
+def cards_html(cards, spots, compared=True):
+    """`compared` is False if the scenes had to be lined up and that did not work. Then silence is not good news."""
     if not cards:
-        return '<h2>Flagged moments <small>0</small></h2><p class="quiet">No moment stands out. Press Space to watch.</p>'
+        text = "No moment stands out. Press Space to watch." if compared else (
+            "The scenes were not compared, so nothing is marked. Press Space and watch both videos.")
+        return f'<h2>Flagged moments <small>0</small></h2><p class="quiet">{text}</p>'
     parts, left = [], iter(spots)
     for card in cards:
         mine = [next(left) for _ in card["spots"]]
@@ -590,7 +624,7 @@ def page_text(result, old, new, pictures, folder):
     seconds = max(video["seconds"] for _, video in sides)
     fps = new.get("fps") or FALLBACK_FPS
     overlay = bool(old) and abs(old["ratio"] / new["ratio"] - 1) <= SAME_SHAPE
-    found = result.get("alignment")
+    found = result.get("alignment") or result.get("matched")  # the second one only knows where the scenes were
     cards = find_cards(result, new, pictures)
     spots = number_spots(cards, seconds)
     pill, tone = PILLS[result["status"]]
@@ -615,14 +649,15 @@ def page_text(result, old, new, pictures, folder):
     parts = {
         "HASH": base64.b64encode(hashlib.sha256(SCRIPT.encode()).digest()).decode(), "STYLE": STYLE, "SCRIPT": SCRIPT,
         "TITLE": f"{pill}: {escape(new['path'].name)}", "PILL": pill, "TONE": tone, "VERDICT": escape(result["verdict"]),
-        "NOTE": f'<p class="quiet">{escape(result["note"])}</p>' if result.get("note") else "",
+        "NOTE": "".join(f'<p class="note{tone}">{escape(text.rstrip("."))}.</p>' for tone, text in (
+            *[(" quiet", result["note"])] * bool(result.get("note")), *(("", text) for text in result.get("warnings", [])))),
         "FACTS": facts_html(old, new), "WIDE": " wide" if new["ratio"] > 1 else "",
         "VIDEOS": videos_html(sides, folder, overlay, bool(found)), "LANES": str(max((s["lane"] for s in spots), default=-1) + 1),
         "PINS": pins_html(spots), "BANDS": bands_html(spots, sides, seconds), "SECONDS": f"{seconds:.2f}",
         "SOURCE": source, "VIEWS": views, "KEYS": hints,
         "SPEEDS": "".join(f'<button data-speed="{s}" aria-pressed="{str(s == 1).lower()}">{s}x</button>'
                           for s in (0.25, 0.5, 1, 1.5, 2)),
-        "CARDS": cards_html(cards, spots), "TIMING": timing_html(found), "OTHERS": others_html(result["groups"]),
+        "CARDS": cards_html(cards, spots, bool(found) or not result.get("warnings")), "TIMING": timing_html(result.get("alignment")), "OTHERS": others_html(result["groups"]),
         "DATA": script_json(data),
     }
     return re.sub(r"\{\{([A-Z]+)\}\}", lambda found: parts[found[1]], PAGE)  # one pass, so a file name is never filled in

@@ -25,8 +25,14 @@ def clock(seconds, tenths=False):
     return f"{int(minutes)}:{rest:04.1f}" if tenths else f"{int(minutes)}:{int(rest):02d}"
 
 
+def clocks(*times):
+    """Say these times all in the same way: with tenths if one of them needs that, or 7.5 would become "0:08"."""
+    tenths = any(round(at, 1) % 1 for at in times)
+    return [clock(at, tenths) for at in times]
+
+
 def span(start, end, joiner=" to "):
-    first, last = clock(start), clock(end)
+    first, last = clocks(start, end)
     return first if first == last else f"{first}{joiner}{last}"
 
 

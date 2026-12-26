@@ -1,17 +1,16 @@
 """Tests of the files around the code: the demo, the workflows and the instructions."""
 import json
+import os
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
-import textwrap
 import unittest
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
-from video_diff import cli, report, tools  # noqa: E402
+from video_diff import cli, tools  # noqa: E402
 
 WORKFLOWS = {path.name: path.read_text(encoding="utf-8") for path in sorted((REPO / ".github/workflows").glob("*.y*ml"))}
 WORKFLOW = WORKFLOWS["check.yml"]
@@ -60,6 +59,19 @@ class Demo(unittest.TestCase):
         data = json.loads(done.stdout)
         self.assertEqual((done.returncode, [p["id"] for p in data["new_problems"]]), (1, ["black"]))
         self.assertEqual(data["new_problems"][0]["times"], [[5.0, 7.5]])
+        # The README and SKILL.md show this very result, so they have to say what it really says.
+        readme, skill = ((REPO / name).read_text(encoding="utf-8") for name in ("README.md", "SKILL.md"))
+        problem, moment = data["new_problems"][0], data["moments"][0]
+        self.assertIn(f"\u274c {data['verdict']}\n   Try: {problem['fix']}\n   Look at: 0:06.2 ({moment['title'].lower()})\n", readme)
+        for part in (data["verdict"], problem["text"], moment["title"]):
+            self.assertIn(json.dumps(part), skill)
+        for field in data:
+            self.assertRegex(skill, rf'"{field}"|`{field}`')
+
+    def test_without_ffmpeg_it_says_so_in_one_line(self):
+        done = subprocess.run([sys.executable, str(REPO / "demo/render.py")], env={**os.environ, "PATH": ""}, capture_output=True, text=True)
+        self.assertEqual((1, "", 1), (done.returncode, done.stdout, done.stderr.count("\n")))
+        self.assertIn("The demo needs ffmpeg. Get it with: brew install ffmpeg", done.stderr)
 
 
 class Workflow(unittest.TestCase):
@@ -79,26 +91,6 @@ class Workflow(unittest.TestCase):
         lines = "\n".join(line for line in WORKFLOW.splitlines() if "args=(" in line or "args+=(" in line)
         used = set(re.findall(r"--[a-z-]+", lines))
         self.assertTrue(used and used <= options, used - options)
-
-    @unittest.skipIf(sys.platform == "win32", "the workflow runs on Linux")
-    def test_the_comment_job_accepts_only_what_it_expects(self):
-        script = textwrap.dedent(re.search(r"<<'PYTHON'\n(.*?)\n +PYTHON\n", WORKFLOW, re.S)[1])
-        jpeg = b"\xff\xd8\xff" + bytes(100)
-
-        def clean(**files):
-            work = Path(tempfile.mkdtemp())
-            self.addCleanup(shutil.rmtree, work)
-            (work / "received").mkdir()
-            for name, data in files.items():
-                (work / "received" / name.replace("__", ".").replace("_", "-")).write_bytes(data)
-            subprocess.run([sys.executable, "-I", "-"], input=script, text=True, cwd=work, check=True)
-            return {path.name: path.read_bytes() for path in (work / "clean").iterdir()}
-
-        good = f"{report.MARKER}\nfine @team".encode()
-        kept = clean(comment__md=good, before_after_1__jpg=jpeg, before_after_2__jpg=b"<script>", other__sh=b"rm")
-        self.assertEqual(sorted(kept), ["before-after-1.jpg", "comment.md"])
-        self.assertEqual(kept["comment.md"], good.replace(b"@", b"&#64;"))
-        self.assertIn(b"Could not check", clean(comment__md=b"buy now")["comment.md"])
 
 
 class Security(unittest.TestCase):
@@ -131,7 +123,8 @@ class Security(unittest.TestCase):
 
     def test_the_job_that_can_write_runs_nothing_from_the_pull_request(self):
         parts = jobs(WORKFLOW)
-        self.assertNotRegex(parts["comment"], r"inputs\.|actions/checkout|SETUP|RENDER|\beval\b|bash -c")
+        self.assertNotRegex(parts["comment"], r"actions/checkout|SETUP|RENDER|\beval\b|bash -c")
+        self.assertEqual(set(re.findall(r"inputs\.\w+", parts["comment"])), {"inputs.name"}, "only a name, and that is checked first")
         self.assertEqual(re.findall(r"uses: ([^@]+)@", parts["comment"]), ["actions/download-artifact"])
         self.assertIn("github.event.pull_request.head.repo.full_name == github.repository", parts["comment"].split("steps:")[0])
 
@@ -174,7 +167,7 @@ class Instructions(unittest.TestCase):
     def test_the_recipes_are_complete_and_safe(self):
         readme = (REPO / "README.md").read_text(encoding="utf-8")
         inputs = set(re.findall(r"^      ([a-z]+):$", WORKFLOW.split("\npermissions:")[0], re.M))
-        self.assertEqual(inputs, {"render", "video", "setup", "folder", "minutes"})
+        self.assertEqual(inputs, {"render", "video", "setup", "folder", "minutes", "name"})
         recipes = {tool: re.search(rf"<summary><b>{tool}</b>.*?```yaml\n(.*?)```", readme, re.S)[1] for tool in RECIPES}
         for tool, text in recipes.items():
             self.assertIn("\non: pull_request\npermissions: {}\n", text, tool)

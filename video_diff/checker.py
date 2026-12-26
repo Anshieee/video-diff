@@ -11,8 +11,8 @@ import sys
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 
-from .decode import FROM_ZERO, black_job, black_parts, copy_jobs, play
-from .tools import LOCAL_ONLY, CannotCheck, run, say
+from .decode import FROM_ZERO, Frames, black_job, black_parts, copy_jobs, notes, play, temporary_folder
+from .tools import LOCAL_ONLY, BadFile, run, say
 
 # All limits here are starting points that worked on real videos, not rules from any platform.
 MAX_SILENCE = 0.8       # seconds of silence worth mentioning
@@ -30,6 +30,8 @@ HELD_SHARE = 0.3        # how often a bar's edge must be seen in the same place
 EDGE_DEPTHS = (2, 8)    # how many lines inside the edge to look for picture
 EDGE_FILL = 0.8         # how much of those lines must show picture
 MISSING_END = 0.5       # damaged, and the picture stops this many seconds early = cut off
+MAX_ERRORS = 10         # healthy files give none, and one with 1 percent of it overwritten gave 11 or more
+HARMLESS = r"non.monoton|Application provided|mmco"  # complaints about times and order, not about a picture that is broken
 HELD_END = 0.1          # a last picture shown for longer than this many seconds is being held
 BAR_FAIL_SHARE = 0.5    # bars in over half the frames = FAIL
 BAR_WARN_SHARE = 0.1    # bars in over a tenth of the frames = WARN
@@ -64,6 +66,7 @@ CLIP_DB = -0.05         # peaks at (or rounding to) 0 dB may be distorted
 
 MAX_LISTED = 10         # silent or still stretches to write out before only counting the rest
 LONG_VIDEO = 300        # tell people to wait if there is more than this many seconds to scan
+MAX_HOURS = 12          # a file that claims to be longer is most likely damaged
 
 
 
@@ -87,16 +90,16 @@ def clock(value):
 
 def probe(video):
     if not video.stat().st_size:
-        raise CannotCheck(f"'{video.name}' is empty (0 bytes). Export or download it again.")
+        raise BadFile(f"'{video.name}' is empty (0 bytes). Export or download it again.")
     result = run(["ffprobe", "-v", "error", *LOCAL_ONLY, "-show_format", "-show_streams",
                   "-of", "json", "-i", str(video)])
     if result.returncode != 0:
-        raise CannotCheck(f"ffprobe could not read '{video.name}'. It may be damaged, cut off or not a video. "
-                          "Try playing it, then export it again.")
+        raise BadFile(f"ffprobe could not read '{video.name}'. It may be damaged, cut off or not a video. "
+                      "Try playing it, then export it again.")
     info = json.loads(result.stdout)
     kind = info.get("format", {}).get("format_name", "")
     if kind == "image2" or kind.endswith("_pipe"):  # ffprobe's names for still pictures
-        raise CannotCheck(f"'{video.name}' is a picture, not a video.")
+        raise BadFile(f"'{video.name}' is a picture, not a video.")
     return info
 
 
@@ -149,7 +152,7 @@ def main_video_stream(info):
         is_cover = stream.get("disposition", {}).get("attached_pic")
         if stream.get("codec_type") == "video" and not is_cover:
             return stream
-    raise CannotCheck("the file has no video in it. Check that you exported the picture as well as the sound.")
+    raise BadFile("the file has no video in it. Check that you exported the picture as well as the sound.")
 
 
 def rotation(stream):
@@ -180,7 +183,7 @@ def displayed_size(stream):
     """
     width, height = stream.get("width", 0), stream.get("height", 0)
     if not width or not height:
-        raise CannotCheck("the video's width and height could not be read.")
+        raise BadFile("the video's width and height could not be read.")
     pixel_shape = 1.0
     try:
         across, down = (int(n) for n in stream.get("sample_aspect_ratio", "1:1").split(":"))
@@ -195,55 +198,54 @@ def displayed_size(stream):
     return width, height, aspect
 
 
-def scan_picture(video, stream, seconds):
+def scan_picture(video, stream, seconds, folder):
     """Watch the whole picture once, and measure everything that needs every picture at the same time.
 
     Return frozen stretches, when the last picture starts, where a cut-off file stops (or None), black stretches, tiny
     grey copies of every picture with their times, sample frames to look for bars, and a dictionary with the rest.
+    The tiny copies stay in `folder`, because a long video has far too many of them to keep in memory.
     """
+    def keep(name, file):  # write down only this, because ffmpeg has about 20 other numbers for every picture
+        return f"metadata=print:key=lavfi.{name}:file={file}"
+
     index, start = f"0:{stream['index']}", f"trim=duration={seconds:.3f},{rotation(stream)[1]}{FROM_ZERO}"
     every = (f"{start},scale={SAMPLE[0]}:{SAMPLE[1]},format=yuv420p,"
-             f"freezedetect=n={FREEZE_NOISE}:d={MAX_STATIC},signalstats,metadata=print:file=levels.txt,"
+             f"freezedetect=n={FREEZE_NOISE}:d={MAX_STATIC},{keep('freezedetect.freeze_start', 'still.txt')},"
+             f"{keep('freezedetect.freeze_end', 'moves.txt')},signalstats,{keep('signalstats.YMAX', 'levels.txt')},"
              # Renumber the tiny copies, so ffmpeg writes one for each picture. It may repeat the last one.
              f"scale={TINY[0]}:{TINY[1]},format=gray,settb=1/25,setpts=N,fps=25")
     rate = max(8 / seconds, min(2, 40 / seconds))  # two a second, but never under 8 or over 40
     some = f"{start},fps={rate:.4f},scale={SAMPLE[0]}:{SAMPLE[1]},format=rgb24"
-    result, files = play(video, [(index, every, ("-r", "25", "-f", "rawvideo", "small")),
-                                 (index, some, ("-f", "rawvideo", "samples")),
-                                 black_job(BLACK_MIN), *copy_jobs(seconds)], seconds)
-    times, brightest, frozen, at, gap = [], [], [], None, 0
-    for line in files.get("levels.txt", b"").decode().splitlines():
-        if line.startswith("frame:"):
-            before, at = at, float(line.rsplit("pts_time:", 1)[1])
-            gap = at - before if before is not None else 0  # time between the last two pictures
-            times.append(at)
-            continue
-        key, _, value = line.partition("=")
-        name = key.rsplit(".", 1)[-1]
-        if name == "YMAX":  # video stores black as 16 and white as 235
-            brightest.append((float(value) - 16) * 255 / 219)
-        elif name == "freeze_start":
-            frozen.append([float(value), seconds])  # stays open if it lasts to the end
-        elif name == "freeze_end" and frozen:
-            frozen[-1][1] = float(value)
-    samples = pieces(files.get("samples", b""), SAMPLE[0] * SAMPLE[1] * 3)
-    if result.returncode != 0 or at is None or not samples:
-        raise CannotCheck("ffmpeg could not scan the picture. The file may be damaged.")
+    result = play(video, [(index, every, ("-r", "25", "-f", "rawvideo", "small")),
+                          (index, some, ("-f", "rawvideo", "samples")),
+                          black_job(BLACK_MIN), *copy_jobs(seconds)], folder, seconds)
+    times, brightest = [], []
+    for at, _, value in notes(folder / "levels.txt"):
+        times.append(at)
+        brightest.append((float(value) - 16) * 255 / 219)  # video stores black as 16 and white as 235
+    samples = list(Frames(folder / "samples", SAMPLE[0] * SAMPLE[1] * 3))
+    if result.returncode != 0 or not times or not samples:
+        raise BadFile("ffmpeg could not scan the picture. The file may be damaged.")
+    at, gap = times[-1], times[-1] - times[-2] if len(times) > 1 else 0  # the last picture, and how long after the one before
+    began, ended = ([float(value) for _, _, value in notes(folder / name)] for name in ("still.txt", "moves.txt"))
+    frozen = [[start, end] for start, end in zip(began, [*ended, seconds])]  # it can last until the end of the video
     # A held last frame can also end early, so only call it cut off if ffmpeg reported damage too.
     damaged = bool(result.stderr.strip())
     stops = round(at, 2) if damaged and seconds - at > MISSING_END + gap else None
-    copies = pieces(files.get("small", b""), TINY[0] * TINY[1])[:len(times)]
+    copies = Frames(folder / "small", TINY[0] * TINY[1], len(times))
     if len(copies) < len(times):  # some are missing, so they can't be matched to the pictures
         copies = []
     black = gaps(black_stretches(brightest, times, seconds), seconds)
-    rest = {"damaged": damaged, "black": [black_parts(files[name], BLACK_MIN) for name in ("black.txt", "almost.txt")],
-            "copies": {name: files[name] for name in ("gray", "blocks", "thumbs") if files.get(name)}}
+    rest = {"damaged": damaged, "errors": count_errors(result.stderr),
+            "black": [black_parts(folder / name, BLACK_MIN) for name in ("black.txt", "almost.txt")],
+            "copies": {path.name: path.read_bytes() for path in (folder / name for name in ("gray", "blocks", "thumbs"))
+                       if path.exists() and path.stat().st_size}}
     return gaps(frozen, seconds), at, stops, black, (copies, times), samples, rest
 
 
-def pieces(data, size):
-    """Cut raw pictures that were saved one after the other into a list. A half one at the end is left out."""
-    return [data[at:at + size] for at in range(0, len(data) - size + 1, size)]
+def count_errors(text):
+    """How many times ffmpeg said that it could not read a picture, and so had to guess or leave it out."""
+    return sum(bool(line.strip()) and not re.search(HARMLESS, line) for line in text.splitlines())
 
 
 def black_stretches(brightest, times, seconds):
@@ -421,7 +423,7 @@ def scan_sound(video, stream, seconds):
     peak = re.findall(r"max_volume: (\S+) dB", result.stderr)
     loud = re.findall(r"I:\s+(-?[\d.]+) LUFS", result.stderr)
     if result.returncode != 0 or not mean or not peak:
-        raise CannotCheck("ffmpeg could not scan the audio track. The file may be damaged.")
+        raise BadFile("ffmpeg could not scan the audio track. The file may be damaged.")
     silent = []
     for kind, value in re.findall(r"silence_(start|end): (\S+)", result.stderr):
         if kind == "start":
@@ -511,7 +513,7 @@ def find_bars(masks, sideways):
 def bars_result(frames):
     masks = [(brighter_than(frame, BLACK_LEVEL), brighter_than(frame, BRIGHT_LEVEL)) for frame in frames]
     if not any(1 in some for some, _ in masks):
-        return "FAIL", "the picture is black all the way through", {"share_of_frames": 1.0}
+        return "FAIL", "the picture is black all the way through", {"share_of_frames": 1.0, "all_black": True}
     found = [bars for bars in (find_bars(masks, sideways) for sideways in (False, True))
              if bars and bars["share_of_frames"] > BAR_WARN_SHARE]
     if not found:
@@ -583,7 +585,10 @@ def details(video):
     video_seconds = (number(stream.get("duration"))
                      or clock(stream.get("tags", {}).get("DURATION")) or total)
     if not video_seconds:
-        raise CannotCheck("the video's duration could not be read.")
+        raise BadFile("the video's duration could not be read.")
+    if max(video_seconds, total or 0) > MAX_HOURS * 3600:
+        raise BadFile(f"the file says it lasts {max(video_seconds, total or 0) / 3600:,.0f} hours, and this checks up to {MAX_HOURS}. "
+                      "It may be damaged.")
     return info, stream, video_seconds, total or video_seconds
 
 
@@ -597,14 +602,16 @@ def check(video):
     sounds = [s for s in info["streams"] if s.get("codec_type") == "audio"]
     # Players start with the track marked as the default, which is not always the first one.
     audio = next((s for s in sounds if s.get("disposition", {}).get("default")), sounds[0] if sounds else None)
-    with ThreadPoolExecutor(1) as pool:  # listen while the picture is being watched
-        listening = pool.submit(scan_sound, video, audio, video_seconds) if audio else None
-        frozen, last, stops, dark, (copies, times), samples, rest = scan_picture(video, stream, video_seconds)
-        sound = listening.result() if listening else None
+    with temporary_folder() as folder:
+        with ThreadPoolExecutor(1) as pool:  # listen while the picture is being watched
+            listening = pool.submit(scan_sound, video, audio, video_seconds) if audio else None
+            frozen, last, stops, dark, (copies, times), samples, rest = scan_picture(video, stream, video_seconds, folder)
+            sound = listening.result() if listening else None
+        bars = bars_result(samples)
+        glitches = glitch_result(copies, times, video_seconds, bars[2].get("side", ""))  # reads from the folder
     if stops is None and is_cut_short(video):
         stops = round(last, 2)
     frozen = outside(frozen, dark)
-    bars = bars_result(samples)
     missing = []
     # The whole file was just read from start to end. Only look at single places if something about that was odd.
     if rest["damaged"] or stops is not None or last < max(video_seconds * 0.75, video_seconds - 1):
@@ -613,6 +620,11 @@ def check(video):
                 and picture_length(video, stream) >= video_seconds - HELD_END)
         missing = missing_stills(video, stream, video_seconds, last if held else None)
     alone = round(seconds - video_seconds, 2) if audio and stops is None else 0  # sound with no picture
+    whole = "PASS", "pictures from start to end"
+    if missing:
+        whole = "FAIL", f"no picture at: {', '.join(missing)}"
+    elif rest["errors"] >= MAX_ERRORS:
+        whole = "FAIL", f"damaged: ffmpeg reported {rest['errors']} errors while it played the picture"
 
     results = [
         ("size", "Size", "INFO", f"{width}x{height}", {}),
@@ -626,9 +638,8 @@ def check(video):
         ("frozen_picture", "Frozen picture", "WARN" if frozen else "PASS",
          f"nothing moves at {describe(frozen)}" if frozen
          else f"no still stretch of {MAX_STATIC:g}s or more", {"stretches": frozen}),
-        ("glitches", "Glitches", *glitch_result(copies, times, video_seconds, bars[2].get("side", ""))),
-        ("whole_file", "Whole file", "FAIL" if missing else "PASS",
-         f"no picture at: {', '.join(missing)}" if missing else "pictures from start to end", {}),
+        ("glitches", "Glitches", *glitches),
+        ("whole_file", "Whole file", *whole, {}),
     ]
     return {"seconds": round(seconds, 2), "width": width, "height": height, "ratio": round(ratio, 4),
             "fps": frame_rate(stream), "black_parts": rest["black"], "copies": rest["copies"],
