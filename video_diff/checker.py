@@ -585,6 +585,8 @@ def details(video):
     video_seconds = (number(stream.get("duration"))
                      or clock(stream.get("tags", {}).get("DURATION")) or total)
     if not video_seconds:
+        video_seconds = number(picture_length(video, stream))
+    if not video_seconds:
         raise BadFile("the video's duration could not be read.")
     if max(video_seconds, total or 0) > MAX_HOURS * 3600:
         raise BadFile(f"the file says it lasts {max(video_seconds, total or 0) / 3600:,.0f} hours, and this checks up to {MAX_HOURS}. "
