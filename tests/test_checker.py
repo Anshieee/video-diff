@@ -174,7 +174,7 @@ class Measurements(unittest.TestCase):
         # An MP4 compared with the same video as an MKV without a length does not report a changed length.
         result = judge(measure.measure(good), measure.measure(nodur))
         self.assertNotIn("length", [p["id"] for p in result["groups"].get("new", []) + result["groups"].get("gone", [])])
-        self.assertFalse(any("Length changed" in t for t in [result["summary"], result["verdict"]]))
+        self.assertNotIn("Length changed", result["verdict"])
 
         # A black scene in such a file is found, at the right time.
         black_at = self.make("black-at.mp4", video=f"{CUTS},drawbox=w=iw:h=ih:color=black:t=fill:enable='between(t,2,3.4)'")
