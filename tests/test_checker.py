@@ -304,3 +304,23 @@ class PlayedOnce(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FramesWithoutADuration(unittest.TestCase):
+    """Chrome writes some frames with no duration; they still take up time in the file."""
+
+    def measured(self, *lines):
+        answer = subprocess.CompletedProcess([], 0, stdout="\n".join(lines) + "\n", stderr="")
+        with mock.patch.object(checker, "run", return_value=answer):
+            return checker.picture_length(Path("clip.mkv"), {"index": 0})
+
+    def test_a_frame_with_no_duration_still_counts_where_it_starts(self):
+        # a 6 s recording whose last frames carry no duration used to read as about 4.6 s
+        length = self.measured("0.000000,0.033333", "4.600000,0.033333", "4.633333,N/A", "5.966667,N/A")
+        self.assertAlmostEqual(length, 5.966667, places=3)
+
+    def test_an_empty_duration_counts_as_zero(self):
+        self.assertAlmostEqual(self.measured("0.000000,1.000000", "1.000000,"), 1.0, places=3)
+
+    def test_a_frame_with_no_start_is_skipped(self):
+        self.assertAlmostEqual(self.measured("0.000000,1.000000", "N/A,0.033333"), 1.0, places=3)
